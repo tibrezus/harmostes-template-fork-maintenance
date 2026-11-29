@@ -39,7 +39,10 @@ Fork maintenance is a **mapping table**: rows map `theirs → ours`
 (theirs = identity, ours = ordinal; stable tags cut deliberately).
 Operations are ROW operations: add (major upgrade = new row + one merge
 of the old ours + green proof), edit, delete. The registry defs in
-`forks/` state the table; transports execute it.
+`forks/` state the table; transports execute it. A row may declare its
+own `upstream_pattern` (branch-per-major: the v17 row claims only v17
+tags); without one it falls back to the def-level
+`versioning.upstream_pattern`.
 
 - **forgejo**: self-hosted — `.github/workflows/sync.yml` in the fork
   repo walks the table daily; dev-build + Flux ImagePolicy roll prod.

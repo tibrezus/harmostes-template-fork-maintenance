@@ -35,13 +35,16 @@ source "$SCRIPT_DIR/derive-release-version.sh"
 RELEASE_AUTO_CUT=$(read_yaml '.release.auto_cut // "none"')
 UPSTREAM_PATTERN=$(read_yaml '.versioning.upstream_pattern // "auto"')
 
-# mapping_release_report <ours-ref> — describe the identity state for one
-# row (always cheap; runs even on no-op rows so staleness is visible).
+# mapping_release_report <ours-ref> [row-pattern] — describe the identity
+# state for one row (always cheap; runs even on no-op rows so staleness is
+# visible). A row may declare its own upstream_pattern (branch-per-major:
+# each release line claims only its own major's tags); the def-level
+# versioning.upstream_pattern is the fallback.
 mapping_release_report() {
-  local ours="$1"
+  local ours="$1" pattern="${2:-$UPSTREAM_PATTERN}"
   git fetch --quiet origin "+refs/tags/*:refs/tags/*" 2>/dev/null || true
-  if ! derive_upstream_identity "origin/$ours" "$UPSTREAM_URL" "$UPSTREAM_PATTERN"; then
-    echo "  identity: (none derivable — pattern '$UPSTREAM_PATTERN' matched no upstream release)"
+  if ! derive_upstream_identity "origin/$ours" "$UPSTREAM_URL" "$pattern"; then
+    echo "  identity: (none derivable — pattern '$pattern' matched no upstream release)"
     return 0
   fi
   local anchor
@@ -55,12 +58,14 @@ mapping_release_report() {
   fi
 }
 
-# mapping_maybe_cut <ours-ref> — mint or nudge per release.auto_cut after a
-# validated push. Never mints a "behind" identity (exact mapping).
+# mapping_maybe_cut <ours-ref> [row-pattern] — mint or nudge per
+# release.auto_cut after a validated push. Never mints a "behind" identity
+# (exact mapping). The row pattern scopes the claim to the row's own
+# release line — a v17 row never claims (or mints) a v16 identity.
 mapping_maybe_cut() {
-  local ours="$1"
-  [ "$RELEASE_AUTO_CUT" = "none" ] && { mapping_release_report "$ours"; return 0; }
-  derive_upstream_identity "origin/$ours" "$UPSTREAM_URL" "$UPSTREAM_PATTERN" || return 0
+  local ours="$1" pattern="${2:-$UPSTREAM_PATTERN}"
+  [ "$RELEASE_AUTO_CUT" = "none" ] && { mapping_release_report "$ours" "$pattern"; return 0; }
+  derive_upstream_identity "origin/$ours" "$UPSTREAM_URL" "$pattern" || return 0
   if [ "$IDENTITY_STATE" = "behind" ]; then
     echo "  NOT cutting: upstream $REMOTE_LATEST content is not in $ours (exact mapping) — map its release line first" >&2
     return 0
@@ -82,11 +87,13 @@ mapping_maybe_cut() {
 }
 
 mapping_walk() {
-  local rows theirs ours conflicted=0 changed=0 base sync_date row_n=0
-  rows=$(read_yaml '.mappings[] | .theirs + " " + .ours')
+  local rows theirs ours row_pattern conflicted=0 changed=0 base sync_date row_n=0
+  # Per-row upstream_pattern (branch-per-major): each release line claims
+  # only its own major's tags. Empty field → def-level fallback.
+  rows=$(read_yaml '.mappings[] | .theirs + " " + .ours + " " + (.upstream_pattern // "")')
   sync_date=$(date +%F)
 
-  while read -r theirs ours; do
+  while read -r theirs ours row_pattern; do
     [ -z "$theirs" ] && continue
     row_n=$((row_n + 1))
     echo ""
@@ -97,7 +104,7 @@ mapping_walk() {
 
     if git merge-base --is-ancestor "upstream/$theirs" "origin/$ours"; then
       echo "  ⊇ holds — no-op"
-      mapping_release_report "$ours"
+      mapping_release_report "$ours" "$row_pattern"
       continue
     fi
 
@@ -129,7 +136,7 @@ mapping_walk() {
         git push origin "HEAD:$ours"
         changed=1
         echo "  pushed — invariant restored (dev-build fires)"
-        mapping_maybe_cut "$ours"   # #627: mint/nudge per release.auto_cut
+        mapping_maybe_cut "$ours" "$row_pattern"   # #627: mint/nudge per release.auto_cut
       else
         echo "ERROR: validation failed for $theirs → $ours; nothing pushed" >&2
         return 1
