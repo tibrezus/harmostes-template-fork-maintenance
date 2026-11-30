@@ -111,9 +111,22 @@ sync-fork.sh <fork>
 
 The mirror exists so `git merge` has a clean upstream ref and `git describe` reaches upstream tags for versioning. It is never the merge target.
 
-### One release line per major
+### One release line per major + one delta trunk
 
 Track the upstream **release/maintenance branch** (e.g. `v16.0/forgejo`), not dev `main` — release branches change slowly, so deltas are small and most merges are clean (the LLM resolver is invoked only on real conflicts). To run multiple upstream majors concurrently, keep one fork release branch per major (`rezus/forgejo-16`, `rezus/forgejo-15`, …), each with its own definition (or a `majors:` list) and synced independently. A bad sync on the staging major cannot touch production. The mirror branch tracks whichever upstream branch the fork line follows.
+
+With multiple majors, set `fork.delta_trunk: <branch>` and land ALL fork-side development on that one branch. Each row's walk runs: (1) upstream sync — merge the line's upstream branch if ¬⊇; (2) trunk propagation — merge the trunk if ¬⊇, ALWAYS after (1), so the delta applies on top of the line's fresh upstream state; (3) identity report/cut scoped by the row's `line:` (pattern `<line>.*`; the legacy per-row `upstream_pattern` is an alias; no def-level fallback — a row with neither fails loud). Merge dedupe handles upstream coverage automatically: converging content produces no delta; a divergence is a normal conflict, escalated and resolved like a sync conflict. Identity is never minted from a trunk-only push — the trunk cannot move the upstream identity.
+
+```
+            upstream v16.0/forgejo ──┐
+                                     ▼   (1) upstream sync per row
+delta trunk (rezus/dev) ────────────► rezus/forgejo-16
+        │                             ▲   (2) trunk propagation per row
+        └── fork-side dev lands here  │
+            upstream v17.0/forgejo ───┴──► rezus/forgejo-17
+```
+
+A major transition under this model = fresh clone of upstream's new line + trunk merge + the ~14-conflict fork-delta surface. NEVER squash a sync/trunk/transition merge into a release line — `⊇` is reachability, not content; a flattened line self-heals on the next walk (re-merge restores ancestry) but the transition cost is not recoverable.
 
 ## Sync model: merge, not replay
 

@@ -71,6 +71,7 @@ Every commit the maintenance system (or its agents) creates on a release branch 
 | Prefix | Who | Meaning |
 |--------|-----|---------|
 | `RZ/sync:` | sync plugin | an upstream merge appended to the release line |
+| `RZ/trunk:` | sync plugin | a delta-trunk propagation merge into a release line (cross-major fork-delta sync) |
 | `RZ/bp:` | `backport.sh` / agent | an upstream commit cherry-picked ahead of the next upstream release — carries `(cherry picked from commit …)` |
 | `RZ/resolve:` | conflict-resolver agent | conflict resolution on a sync/backport branch |
 | `RZ/feat:` / `RZ/fix:` | humans | new fork customizations |
@@ -97,6 +98,16 @@ git merge --no-ff upstream/<branch>                  # append upstream's delta
 **Why this is ideal for an LLM maintainer:** the conflict surface is small and stable, the 3-way context is concrete (the LLM reads base/ours/theirs + each patch's declared intent), a wrong call is one revert, and — because we track **release branches** (below) — most merges are *clean*, so the LLM is invoked only on the rare real conflict. On conflict the LLM resolver ([`resolve-conflict.sh`](templates/resolve-conflict.sh)) re-creates the exact merge and resolves the 3-way regions from the fork's wiki chapter, then re-runs the gates as **proof** before merge (gate 6).
 
 **Track release branches, not main; one release line per major.** Point `upstream.branch` at the upstream **release/maintenance branch** (e.g. `v16.0/forgejo`), not the dev `main`. Release branches change slowly → smaller, stabler deltas → fewer conflicts → fewer chances for the LLM to err. To support multiple upstream majors concurrently, keep **one fork release branch per major** (`rezus/forgejo-16`, `rezus/forgejo-15`, …), each tracking its release branch and synced independently — a bad sync on the staging major cannot touch production. (A fork that must track `main` can still merge `main`; the safety properties of merge hold regardless — release-branch tracking just adds stability.)
+
+**Delta trunk: fork-side development propagates to every major automatically.** With two majors tracked, fork-side work landing on one line never reaches the others — the ⊇ no-op test checks upstream→line reachability only, so fork-side commits are invisible across rows (observed live 2026-11-30: two fork-side commits on `rezus/forgejo-16` missing from `rezus/forgejo-17` while BOTH rows reported green no-ops). Set `fork.delta_trunk: <branch>` and land fork-side development on that ONE branch; each row's walk then runs **trunk propagation AFTER the upstream sync** — the fork delta is always applied on top of the line's fresh upstream state:
+
+```bash
+git merge --no-ff -m "RZ/trunk: rezus/dev → rezus/forgejo-17 (DATE)" origin/rezus/dev
+```
+
+The same gate chain applies (marker scan → validation delegate → regen → push); trunk conflicts escalate exactly like sync conflicts (labelled PR + resolver event). "Upstream later covered the feature" resolves itself: merge dedupe converges identical content (no delta), and a divergence is a normal conflict the resolver settles by the standing rule (the rezus intent lives on our side) — retire the trunk copy when upstream's is equivalent. A row carrying neither `line:` nor the legacy per-row `upstream_pattern` fails the walk loud — identity scope is never guessed from a def-level pattern (a def-level pattern mis-scopes every other major's rows).
+
+**Squash policy (ancestry is load-bearing).** `⊇` is *reachability*, not content: `git merge-base --is-ancestor upstream/<line> rezus/<line>`. PRs from fork feature branches may squash-merge (CI validated the squashed result). But any merge whose tree CARRIES upstream or trunk content must merge with ancestry — never squash a sync, trunk-propagation, or major-transition merge into a release line: flattening destroys reachability, the walk re-merges everything next cycle, and major transitions turn into 150+ upstream-vs-upstream conflict graveyards. If a line is ever squash-flattened anyway, the next walk **self-heals** it: the ⊇ check fails, the walk re-merges upstream and the trunk, and reachability is restored (pinned by `mapping-propagate.test.sh`).
 
 ## When to use this skill
 
