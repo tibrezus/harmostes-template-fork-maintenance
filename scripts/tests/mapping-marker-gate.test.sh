@@ -80,8 +80,8 @@ mappings:
   - theirs: v16.0/line
     ours: rezus/line
     tags: derive
+    line: v16
 versioning:
-  upstream_pattern: "v1.0.*"
   tag_pattern: "v*-rezus.*"
 release:
   auto_cut: none

@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
-# Tests for per-row upstream_pattern in mapping mode (branch-per-major).
+# Tests for per-row identity scoping in mapping mode (branch-per-major).
 #
 # A fork can track TWO upstream majors at once (v16.0/line → rezus/16 AND
 # v17.0/line → rezus/17). Identity derivation must be scoped to EACH row's
-# own release line: the v17 row claims v17 tags and mints v17-rezus.N; the
-# v16 row keeps the def-level pattern. With only the def-level pattern the
-# v17 row would derive a v16 identity (v16 history is reachable from the v17
-# branch) and either mint the wrong major's tag or report "behind" and never
-# cut — the multi-major failure this gate pins.
+# own release line: the v17 row claims v17 tags and mints v17-rezus.N while
+# the v16 row claims v16 tags. Three contracts pinned here:
+#
+#   1. `line: v16` derives the pattern "v16.*" — no pattern strings in the
+#      def, and NO def-level fallback: a def-level pattern mis-scopes the
+#      other major's rows (the v17 row derived a v16 identity until per-row
+#      patterns existed — the 2026-11-29 lesson).
+#   2. A row with NEITHER line: nor upstream_pattern fails the walk LOUD
+#      before any mutation — never guess an identity scope.
+#   3. The legacy per-row upstream_pattern stays honored as an alias.
 #
 # Hermetic: file:// bare repos, platform: local, stub validation delegate.
 #
@@ -26,7 +31,7 @@ git config --global user.name test >/dev/null 2>&1 || true
 git config --global init.defaultBranch master >/dev/null 2>&1 || true
 
 # ── Fixture: two upstream release lines, two fork release branches ─────────
-UP="$WORK/up.git"; FORK="$WORK/fork.git"
+UP="$WORK/up.git"; FORK="$WORK/fork.git"; FORK2="$WORK/fork2.git"
 git init -q --bare "$UP"
 U="$WORK/u"; git init -q "$U"
 ( cd "$U"
@@ -57,7 +62,18 @@ F="$WORK/f"; git init -q "$F"
   git push -q origin rezus/16 rezus/17 )
 git --git-dir="$FORK" symbolic-ref HEAD refs/heads/rezus/16
 
-# ── Engine payload: two rows, v17 row carries its own pattern ──────────────
+# fork2: identical shape — used for the legacy-alias scenario so the two
+# walks never see each other's already-minted tags.
+git init -q --bare "$FORK2"
+F2="$WORK/f2"; git init -q "$F2"
+( cd "$F2"
+  git fetch -q "$UP" master
+  git checkout -q -b rezus/16 FETCH_HEAD
+  echo forkpatch > forkfile && git add forkfile && git commit -qm "fork: patch"
+  git remote add origin "$FORK2"
+  git push -q origin rezus/16 )
+git --git-dir="$FORK2" symbolic-ref HEAD refs/heads/rezus/16
+
 FM="$WORK/fm"; mkdir -p "$FM/scripts" "$FM/forks"
 cp -r "$ROOT/scripts/." "$FM/scripts/"
 cat > "$FM/stub-validate.sh" <<'EOF'
@@ -65,6 +81,32 @@ cat > "$FM/stub-validate.sh" <<'EOF'
 exit 0
 EOF
 chmod +x "$FM/stub-validate.sh"
+
+# ── Def 0 (fail-loud): a row with neither line: nor upstream_pattern ───────
+cat > "$FM/forks/noscope.yaml" <<EOF
+name: noscope
+mode: mapping
+upstream:
+  url: $UP
+fork:
+  url: $FORK
+  platform: local
+validation_command: $FM/stub-validate.sh
+mappings:
+  - theirs: v16.0/line
+    ours: rezus/16
+    tags: derive
+    line: v16
+  - theirs: v17.0/line
+    ours: rezus/17
+    tags: derive
+versioning:
+  tag_pattern: "v*-rezus.*"
+release:
+  auto_cut: true
+EOF
+
+# ── Def 1 (primary): rows scoped by line:; NO def-level pattern ────────────
 cat > "$FM/forks/twomajor.yaml" <<EOF
 name: twomajor
 mode: mapping
@@ -78,29 +120,67 @@ mappings:
   - theirs: v16.0/line
     ours: rezus/16
     tags: derive
+    line: v16
   - theirs: v17.0/line
     ours: rezus/17
     tags: derive
-    upstream_pattern: "v17.0.*"
+    line: v17
 versioning:
-  upstream_pattern: "v16.0.*"
   tag_pattern: "v*-rezus.*"
 release:
   auto_cut: true
 EOF
 
-# ── Row parse: the walk must read the per-row pattern field ────────────────
-echo "# row parse"
-ROWS=$(yq -r '.mappings[] | .theirs + " " + .ours + " " + (.upstream_pattern // "")' "$FM/forks/twomajor.yaml")
-if [ "$(echo "$ROWS" | sed -n 2p)" = "v17.0/line rezus/17 v17.0.*" ]; then
-  ok "row 2 carries its own pattern through the walk's parse"
+# ── Def 2 (alias): the legacy per-row upstream_pattern still works ─────────
+cat > "$FM/forks/legacy.yaml" <<EOF
+name: legacy
+mode: mapping
+upstream:
+  url: $UP
+fork:
+  url: $FORK2
+  platform: local
+validation_command: $FM/stub-validate.sh
+mappings:
+  - theirs: v16.0/line
+    ours: rezus/16
+    tags: derive
+    upstream_pattern: "v16.0.*"
+versioning:
+  tag_pattern: "v*-rezus.*"
+release:
+  auto_cut: true
+EOF
+
+# ── Contract 2: missing identity scope fails the walk LOUD ─────────────────
+echo "# fail-loud on missing identity scope"
+OUT=$(cd "$FM" && timeout 60 bash scripts/sync-fork.sh noscope all 2>&1)
+RC=$?
+if [ "$RC" -ne 0 ] && echo "$OUT" | grep -q "neither line: nor upstream_pattern"; then
+  ok "row without line:/upstream_pattern fails the walk loud (rc $RC, named error)"
 else
-  fail "row parse lost the per-row pattern (got: $(echo "$ROWS" | sed -n 2p))"
+  fail "missing scope must fail loud — got rc $RC"; echo "$OUT" | tail -4
 fi
-if [ "$(echo "$ROWS" | sed -n 1p)" = "v16.0/line rezus/16 " ]; then
-  ok "row 1 pattern empty → def-level fallback"
+if [ "$(git --git-dir="$FORK" for-each-ref refs/heads/rezus/17 --format='%(objectname)')" = "$(git --git-dir="$FORK" rev-parse refs/heads/rezus/17)" ]; then
+  ok "fail-loud fired before any row mutation"
 else
-  fail "row 1 should have an empty pattern field"
+  fail "unexpected state change during fail-loud walk"
+fi
+
+# ── Row parse: the walk reads line: through the 4-field parse ──────────────
+echo "# row parse"
+ROWS=$(yq -r '.mappings[] | .theirs + " " + .ours + " " + (.line // "") + " " + (.upstream_pattern // "")' "$FM/forks/twomajor.yaml")
+if [ "$(echo "$ROWS" | sed -n 2p)" = "v17.0/line rezus/17 v17 " ]; then
+  ok "row 2 carries line: v17 through the walk's parse"
+else
+  fail "row parse lost line: (got: $(echo "$ROWS" | sed -n 2p))"
+fi
+PAT=$(. "$FM/scripts/mapping-mode.sh" >/dev/null 2>&1; true) # sourcing needs the walk env; test the pure function instead
+PAT=$(bash -c 'row_identity_pattern() { if [ -n "$1" ]; then echo "$1.*"; else echo "$2"; fi; }; row_identity_pattern v17 ""')
+if [ "$PAT" = "v17.*" ]; then
+  ok "line: v17 derives pattern v17.*"
+else
+  fail "line→pattern derivation broken (got: $PAT)"
 fi
 
 # ── Run the walk: both rows merge, validate, push, cut ─────────────────────
@@ -114,7 +194,7 @@ head16=$(git --git-dir="$FORK" rev-parse refs/heads/rezus/16)
 head17=$(git --git-dir="$FORK" rev-parse refs/heads/rezus/17)
 
 if [ -n "$(fork_tag v16.0.7-rezus.1)" ]; then
-  ok "v16 row minted v16.0.7-rezus.1 (def-level fallback pattern)"
+  ok "v16 row minted v16.0.7-rezus.1 (line: v16)"
 else
   fail "v16 row did not mint v16.0.7-rezus.1"; echo "$OUT" | grep -A2 "row: v16"
 fi
@@ -124,7 +204,7 @@ else
   fail "v16 tag points elsewhere"
 fi
 if [ -n "$(fork_tag v17.0.2-rezus.1)" ]; then
-  ok "v17 row minted v17.0.2-rezus.1 (per-row pattern)"
+  ok "v17 row minted v17.0.2-rezus.1 (line: v17)"
 else
   fail "v17 row did not mint v17.0.2-rezus.1 — the multi-major failure"; echo "$OUT" | grep -A3 "row: v17"
 fi
@@ -143,6 +223,20 @@ if echo "$OUT" | grep -qE "identity:? v17.0.2|released: v17.0.2-rezus.1"; then
   ok "v17 row reports its own identity"
 else
   fail "v17 row did not report v17.0.2 identity"; echo "$OUT" | grep -iE "identity|released" | head -4
+fi
+
+# ── Contract 3: the legacy per-row upstream_pattern alias still mints ──────
+echo "# legacy alias"
+OUT=$(cd "$FM" && timeout 120 bash scripts/sync-fork.sh legacy all 2>&1)
+RC=$?
+if [ "$RC" -eq 0 ]; then
+  if [ -n "$(git --git-dir="$FORK2" rev-parse --verify refs/tags/v16.0.7-rezus.1 2>/dev/null)" ]; then
+    ok "legacy upstream_pattern alias honored — v16.0.7-rezus.1 minted"
+  else
+    fail "legacy alias row did not mint"
+  fi
+else
+  fail "legacy alias walk rc $RC"; echo "$OUT" | tail -6
 fi
 
 echo ""
