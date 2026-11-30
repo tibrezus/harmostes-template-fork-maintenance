@@ -181,6 +181,20 @@ Adding a language/ecosystem = adding a check type (`cargo_build`, `cmake_build`,
 
 **Critical**: validation output goes to a **per-fork** file (`/tmp/fork-validation-<name>.md`), never a shared path. One CronJob pod syncs many forks — a shared file is how fork A's results end up in fork B's PR body.
 
+## The feature matrix: addon features are obligations, not memories
+
+An addon feature is not done when its API endpoint merges — it is done when every internal tool exposes it. That chain is enforced deterministically by a **feature manifest** in the fork repo (`.github/fork/features.yaml`, walked by `.github/fork/check-features.sh`, wired into the repo-local validation delegate so EVERY line proves its own surfaces on EVERY merge):
+
+| pass | polarity | checks |
+|---|---|---|
+| 1 spec identity | **red** on loss | `operations_any` (≥1 operationId in the swagger spec — lists absorb upstream renames, e.g. `RerunActionJob` → `repoRerunActionJob`) + code signatures |
+| 2 tool coverage | **red** on loss | descriptor entries in `gen/polish.json` (the generated polished CLI layer), hand-polished command flags, chart markers, test files — per line |
+| 3 spec-diff inventory | **amber**, never blocks | when the spec changed since the merge-base: new operations must have reached the GENERATED layer (regen skipped = red); NEW parameters on existing endpoints must be claimed (`claims:` — planned work naming its tracking issue) or they are emitted to `manifests/feature-tasks.json` as `::warning` |
+
+**Polarity is the design**: regressions of DECLARED features block the sync; unclaimed upstream capabilities emit tasks instead — a security sync must never wait on polish work. The generative loop closes the residue: implement the polished surface ON THE DELTA TRUNK (trunk propagation carries it to every major — see branch topology above), then graduate the params from `claims:` into real `fj:` obligations in the same PR. New fork features add their manifest row IN THE SAME PR as the feature.
+
+The delegate needs no engine changes for this: the mapping walk already hands it the merge-base. The matrix is hermetically tested (`.github/fork/tests/check-features.test.sh` — green/red/amber/claims/absorption scenarios) and runs as a standing CI job on the fork repo.
+
 ## Adding a new fork
 
 1. `forks/<name>.yaml` — the definition (host, patches w/ signatures, additive paths, deletions, validation, release).
