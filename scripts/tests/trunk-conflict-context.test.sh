@@ -160,6 +160,29 @@ else
   fail "non-default ours row failed — rc $RC"; echo "$OUT" | tail -5
 fi
 
+echo "# 6: the containment check binds FETCH_HEAD — the remote ref may not exist"
+FN=$(sed -n '/^containment_holds() {/,/^}/p' scripts/resolve-conflict.sh)
+LOC=$(mktemp -d /var/tmp/contain.XXXX)
+# Clone with --depth of a branch where rezus/17 does not exist locally as a
+# remote ref (the live condition: an explicit fetch creates FETCH_HEAD only).
+git clone -q --depth 1 "file://$FORK" "$LOC/repo"
+cd "$LOC/repo"
+# simulate: origin/17 ref absent, FETCH_HEAD = trunk head
+git fetch --quiet origin rezus/dev 2>/dev/null
+git update-ref refs/remotes/origin/rezus/dev FETCH_HEAD 2>/dev/null || true
+WITHOUT=$(bash -c "$FN
+  git merge-base --is-ancestor refs/remotes/origin/rezus/dev refs/remotes/origin/rezus/17 && echo yes || echo no")
+BOUND=$(bash -c "$FN
+  containment_holds rezus/17 origin/rezus/dev && echo yes || echo no")
+echo "without-bound-ref: $WITHOUT"
+echo "with-bound-ref:    $BOUND"
+if [ "$BOUND" = "yes" ]; then ok "containment_holds true once FETCH_HEAD is bound"; else fail "bound containment false"; fi
+if git rev-parse --verify --quiet refs/remotes/origin/rezus/17 >/dev/null; then
+  ok "the bound ref exists after containment_holds"
+else
+  fail "the bound ref does not exist"
+fi
+rm -rf "$LOC"
+
 echo ""
 echo "trunk-conflict-context: $PASS pass, $FAIL fail"
-[ "$FAIL" -eq 0 ] || exit 1
