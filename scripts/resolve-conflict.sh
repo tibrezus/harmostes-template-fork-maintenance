@@ -177,7 +177,20 @@ SYNC_BRANCH="${EVENT_CONFLICT_BRANCH:-rezus/sync-${SYNC_DATE}}"
 # hit, so the agent resolves the real 3-way regions. With the stable per-row
 # conflict branch (#637) this REPLAYS onto the branch the plugin pushed — the
 # existing PR stays the single thread and gets merged, never orphaned.
-git checkout -B "$SYNC_BRANCH" "$OURS"
+# $OURS is a branch name from the def. A `--depth 100` clone fetches ONLY the
+# fork's default branch, so origin/<ours> may be absent for another row
+# (observed live: row 17 while the default is 16). Fetch it explicitly and
+# bind the remote ref before checkout.
+OURS_REF="$OURS"
+if ! git rev-parse --verify --quiet "$OURS_REF" >/dev/null 2>&1; then
+  OURS_REF="origin/$OURS"
+  if ! git rev-parse --verify --quiet "$OURS_REF" >/dev/null 2>&1; then
+    git fetch --depth 100 origin "$OURS" || { echo "ERROR: cannot fetch fork branch $OURS" >&2; exit 1; }
+    git update-ref "refs/remotes/origin/$OURS" FETCH_HEAD
+    OURS_REF="origin/$OURS"
+  fi
+fi
+git checkout -B "$SYNC_BRANCH" "$OURS_REF"
 
 # Clone the org wiki for the fork's intent (the "Fork Maintenance" chapter).
 WIKI_PAGE=""

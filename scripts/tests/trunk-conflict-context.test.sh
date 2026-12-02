@@ -60,9 +60,9 @@ cat > "$FM/forks/twolines.yaml" <<EOF
 name: twolines
 mode: mapping
 upstream:
-  url: $UP
+  url: file://$UP
 fork:
-  url: $FORK
+  url: file://$FORK
   platform: local
   delta_trunk: rezus/dev
 mappings:
@@ -139,6 +139,26 @@ echo "# 4: row identity scope uses line:"
 # scope expression directly from the def parse.
 PAT=$(cd "$FM" && yq -r '.mappings[] | select(.ours == "rezus/16") | .line' "forks/twolines.yaml")
 if [ "$PAT" = "v16" ]; then ok "row carries line: v16 (scope derives v16.*)"; else fail "line: not parsed"; fi
+
+echo "# 5: a row whose ours is NOT the clone default resolves (origin/<ours>)"
+( cd "$F"
+  git fetch -q "$FORK"
+  git checkout -q rezus/dev
+  git checkout -q -b rezus/17 rezus/dev
+  git push -q origin rezus/17 )
+cat >> "$FM/forks/twolines.yaml" <<'YAML2'
+  - theirs: v16.0/line
+    ours: rezus/17
+    tags: derive
+    line: v16
+YAML2
+OUT=$(run_phase1 "$(event trunk/rezus/dev rezus/17 conflict/trunk-rezus-dev)")
+RC=$(sed -n 's/^RC=//p' <<< "$OUT" | tail -1)
+if [ "$RC" = 0 ] && grep -q "PHASE1_ONLY: source=origin/rezus/dev ours=rezus/17" <<< "$OUT"; then
+  ok "non-default ours row checked out via origin/rezus/17"
+else
+  fail "non-default ours row failed — rc $RC"; echo "$OUT" | tail -5
+fi
 
 echo ""
 echo "trunk-conflict-context: $PASS pass, $FAIL fail"
