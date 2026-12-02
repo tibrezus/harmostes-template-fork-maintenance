@@ -34,22 +34,36 @@ HARMOSTES="${HARMOSTES:-harmostes}"
 
 [ -f "$DEF_FILE" ] || { echo "ERROR: fork definition not found: $DEF_FILE" >&2; exit 1; }
 if [ -z "${ZAI_API_KEY:-}" ] && [ -n "${LLM_WIKI_ZAI_TOKEN:-}" ]; then export ZAI_API_KEY="$LLM_WIKI_ZAI_TOKEN"; fi
-[ -n "${ZAI_API_KEY:-}" ] || { echo "ERROR: ZAI_API_KEY not set" >&2; exit 1; }
-command -v pi >/dev/null 2>&1 || { echo "ERROR: pi not on PATH" >&2; exit 1; }
+# The agent tools are only needed from Phase 2. Phase 1 (clone/fetch/merge) and
+# the hermetic RESOLVER_PHASE1_ONLY test do not require them.
+if [ "${RESOLVER_PHASE1_ONLY:-0}" != "1" ]; then
+  [ -n "${ZAI_API_KEY:-}" ] || { echo "ERROR: ZAI_API_KEY not set" >&2; exit 1; }
+  command -v pi >/dev/null 2>&1 || { echo "ERROR: pi not on PATH" >&2; exit 1; }
+fi
 # Resolve the harmostes binary into an ARRAY so a "python3 /path/harmostes.py"
 # value word-splits correctly (a quoted scalar would be one command name →
 # exit 127). Honors $HARMOSTES, else 'harmostes' on PATH, else the baked-in .py.
-if [ -n "${HARMOSTES:-}" ]; then
-    read -ra HARMOSTES_CMD <<<"$HARMOSTES"
-elif command -v harmostes >/dev/null 2>&1; then
-    HARMOSTES_CMD=(harmostes)
-elif [ -x /usr/local/bin/harmostes.py ]; then
-    HARMOSTES_CMD=(python3 /usr/local/bin/harmostes.py)
-else
-    echo "ERROR: harmostes not found" >&2; exit 1
+if [ "${RESOLVER_PHASE1_ONLY:-0}" != "1" ]; then
+  if [ -n "${HARMOSTES:-}" ]; then
+      read -ra HARMOSTES_CMD <<<"$HARMOSTES"
+  elif command -v harmostes >/dev/null 2>&1; then
+      HARMOSTES_CMD=(harmostes)
+  elif [ -x /usr/local/bin/harmostes.py ]; then
+      HARMOSTES_CMD=(python3 /usr/local/bin/harmostes.py)
+  else
+      echo "ERROR: harmostes not found" >&2; exit 1
+  fi
 fi
 
-read_yaml() { yq -r "$1" "$DEF_FILE"; }
+read_yaml() {
+  local v
+  v=$(yq -r "$1" "$DEF_FILE" 2>/dev/null || echo "")
+  # yq -r prints a literal "null" for absent keys; treat it as empty so
+  # branch lookups never become a "null" git ref.
+  [ "$v" = "null" ] && v=""
+  printf '%s
+' "$v"
+}
 FORK_URL=$(read_yaml '.fork.url')
 FORK_DEFAULT_BRANCH=$(read_yaml '.fork.default_branch')
 UPSTREAM_URL=$(read_yaml '.upstream.url')
@@ -80,16 +94,52 @@ if [ -n "$EVENT_THEIRS" ] || [ -n "$EVENT_OURS" ] || [ -n "$EVENT_CONFLICT_BRANC
   done <<< "$(read_yaml '.mappings[] | .theirs + " " + .ours' 2>/dev/null || true)"
   # legacy payload shape: the def's own top-level pair is a valid "row"
   { [ "$EVENT_THEIRS" = "$UPSTREAM_BRANCH" ] && [ "$EVENT_OURS" = "$FORK_DEFAULT_BRANCH" ]; } && ROW_DECLARED=true
+  # delta-trunk propagation (#13): theirs is the trunk branch, ours is any
+  # declared row's ours. The merge is origin/<trunk> into <ours>.
+  TRUNK=$(read_yaml '.fork.delta_trunk // ""')
+  if [ -n "$TRUNK" ] && [ "$EVENT_THEIRS" = "trunk/$TRUNK" ]; then
+    while read -r ro; do
+      { [ -n "$ro" ] && [ "$ro" = "$EVENT_OURS" ]; } && ROW_DECLARED=true
+    done <<< "$(read_yaml '.mappings[].ours' 2>/dev/null || true)"
+  fi
   BRANCH_DECLARED=false
   [ -z "$EVENT_CONFLICT_BRANCH" ] && BRANCH_DECLARED=true
   [ "$EVENT_CONFLICT_BRANCH" = "$(conflict_branch_for "$EVENT_THEIRS")" ] && BRANCH_DECLARED=true
+  # trunk propagation uses conflict/trunk-<trunk>, the same conflict_branch_for
+  # rule applied to "trunk/<trunk>" — already covered above; this explicit
+  # check documents the shape and guards the trunk branch name.
+  [ -n "$TRUNK" ] && [ "$EVENT_CONFLICT_BRANCH" = "conflict/trunk-$TRUNK" ] && BRANCH_DECLARED=true
   if [ "$ROW_DECLARED" != true ] || [ "$BRANCH_DECLARED" != true ]; then
     echo "WARNING: event row context does not match the def (theirs='$EVENT_THEIRS' ours='$EVENT_OURS' branch='$EVENT_CONFLICT_BRANCH') — discarding, falling back to the def" >&2
     EVENT_THEIRS=""; EVENT_OURS=""; EVENT_CONFLICT_BRANCH=""
   fi
 fi
-THEIRS="${EVENT_THEIRS:-$UPSTREAM_BRANCH}"
-OURS="${EVENT_OURS:-$FORK_DEFAULT_BRANCH}"
+# Fallback: the def's top-level pair for legacy defs; for a MAPPING def the
+# top-level fields are absent, so fall back to the FIRST declared row rather
+# than empty strings (which used to fetch "null" → rc 128).
+if [ -z "${EVENT_THEIRS:-}" ] && [ -z "${EVENT_OURS:-}" ]; then
+  if [ -n "$UPSTREAM_BRANCH" ] && [ -n "$FORK_DEFAULT_BRANCH" ]; then
+    THEIRS="$UPSTREAM_BRANCH"; OURS="$FORK_DEFAULT_BRANCH"
+  else
+    FIRST_ROW=$(read_yaml '.mappings[0] | .theirs + " " + .ours' 2>/dev/null || echo "")
+    THEIRS="${FIRST_ROW%% *}"; OURS="${FIRST_ROW##* }"
+    [ -n "$THEIRS" ] && [ -n "$OURS" ] || { echo "ERROR: def has no mapping row and no legacy branch pair — cannot resolve" >&2; exit 1; }
+  fi
+else
+  THEIRS="${EVENT_THEIRS:-$UPSTREAM_BRANCH}"
+  OURS="${EVENT_OURS:-$FORK_DEFAULT_BRANCH}"
+fi
+TRUNK=$(read_yaml '.fork.delta_trunk // ""')
+# Merge source: upstream rows merge upstream/<theirs>; trunk propagation
+# (#13) merges the fork's own trunk branch, so the ref comes from origin.
+MERGE_REMOTE="upstream"
+MERGE_REF="$THEIRS"
+MERGE_LABEL="upstream"
+if [ -n "$TRUNK" ] && [ "$THEIRS" = "trunk/$TRUNK" ]; then
+  MERGE_REMOTE="origin"
+  MERGE_REF="$TRUNK"
+  MERGE_LABEL="trunk"
+fi
 
 echo "=== resolve-conflict: $FORK_NAME (merge + harmostes) ==="
 source "$SCRIPT_DIR/git-host.sh"
@@ -110,9 +160,15 @@ git remote add upstream "$UPSTREAM_URL"
 # as "not something we can merge"; the agent then ran on a markerless tree
 # and the gate passed vacuously (#637 review finding 1). Legacy: THEIRS ==
 # UPSTREAM_BRANCH — same line.
-git fetch --depth 100 upstream "$THEIRS" --tags
+# Explicit ref fetch lands in FETCH_HEAD only; bind it to a local ref name so
+# every later git step ("origin/<ref>", "upstream/<ref>") resolves.
+git fetch --depth 100 "$MERGE_REMOTE" "$MERGE_REF" --tags
+MERGE_TARGET="$MERGE_REMOTE/$MERGE_REF"
+if ! git rev-parse --verify --quiet "$MERGE_TARGET" >/dev/null; then
+  git update-ref "refs/remotes/$MERGE_TARGET" FETCH_HEAD
+fi
 
-MERGE_BASE=$(git merge-base "HEAD" "upstream/$THEIRS" 2>/dev/null || echo "")
+MERGE_BASE=$(git merge-base "HEAD" "$MERGE_TARGET" 2>/dev/null || echo "")
 SYNC_DATE=$(date +%Y-%m-%d)
 SYNC_BRANCH="${EVENT_CONFLICT_BRANCH:-rezus/sync-${SYNC_DATE}}"
 
@@ -132,15 +188,23 @@ if git clone --depth 1 "$WIKI_REPO" "$WIKI_DIR" 2>/dev/null; then
 fi
 
 echo ""
-echo "=== Merging upstream/$THEIRS into $SYNC_BRANCH ==="
+echo "=== Merging ${MERGE_REMOTE}/${MERGE_REF} into $SYNC_BRANCH ==="
 NEEDS_LLM=0
 if ! git merge --no-ff --no-edit \
-     -m "RZ/sync: merge upstream ${THEIRS} into ${OURS} (${SYNC_DATE})" \
-     "upstream/${THEIRS}"; then
+     -m "RZ/sync: merge ${MERGE_LABEL} ${MERGE_REF} into ${OURS} (${SYNC_DATE})" \
+     "$MERGE_TARGET"; then
   NEEDS_LLM=1
   echo "  merge stopped on a conflict — harmostes will drive it"
 else
   echo "  merge clean"
+fi
+
+# Testability hook: stop after Phase 1 so the ref/context selection can be
+# proven hermetically (no agent, no LLM). Never set in production.
+if [ "${RESOLVER_PHASE1_ONLY:-0}" = "1" ]; then
+  echo "PHASE1_ONLY: source=${MERGE_REMOTE}/${MERGE_REF} ours=${OURS} branch=${SYNC_BRANCH} needs_llm=${NEEDS_LLM}"
+  git diff --name-only --diff-filter=U 2>/dev/null | sed 's/^/  conflicted: /' || true
+  exit 0
 fi
 
 # ── Phase 2: harmostes — agent task → gate → feedback-as-session-continuation ─
@@ -154,7 +218,7 @@ if [ "$NEEDS_LLM" = "1" ]; then
 You are resolving a git merge conflict.
 
 Working directory: $WORKDIR  (clone of the '$FORK_NAME' fork; on branch $SYNC_BRANCH,
-mid-merge — merging upstream $THEIRS into the release line. The merge
+mid-merge — merging ${MERGE_LABEL} $MERGE_REF into the release line. The merge
 brought upstream's delta ON TOP of our customizations; only the regions where
 upstream AND our patches both changed are in conflict.)
 
@@ -228,7 +292,7 @@ host_pr_merge "$SYNC_BRANCH" >/dev/null 2>&1 || echo "WARNING: PR merge failed f
 # release line now CONTAINS the upstream row head (ours ⊇ theirs). The
 # containment check is the truth; host_pr_merge's echo is not.
 git fetch --quiet origin "$OURS" 2>/dev/null || true
-if git merge-base --is-ancestor "upstream/$THEIRS" "origin/$OURS" 2>/dev/null; then
+if git merge-base --is-ancestor "$MERGE_TARGET" "origin/$OURS" 2>/dev/null; then
   host_pr_close_conflicts "$OURS" "$SYNC_BRANCH" || true
 
   # #627 shared derivation — the SAME helpers phase_tag and
@@ -245,7 +309,11 @@ if git merge-base --is-ancestor "upstream/$THEIRS" "origin/$OURS" 2>/dev/null; t
   # shellcheck disable=SC1091
   source "$SCRIPT_DIR/derive-release-version.sh"
   AUTO_RELEASE=$(read_yaml '(.auto.release // .release.auto_cut // "off")')
-  UPSTREAM_PATTERN=$(read_yaml '.versioning.upstream_pattern // "auto"' 2>/dev/null || echo auto)
+  # Identity scope: the ROW's line: (derives "<line>.*") or its legacy per-row
+# upstream_pattern. The def-level fallback was DELETED (#13) — never guess.
+ROW_LINE=$(read_yaml ".mappings[] | select(.ours == \"$OURS\") | .line // \"\"" 2>/dev/null || echo "")
+ROW_PATTERN=$(read_yaml ".mappings[] | select(.ours == \"$OURS\") | .upstream_pattern // \"\"" 2>/dev/null || echo "")
+if [ -n "$ROW_LINE" ]; then UPSTREAM_PATTERN="$ROW_LINE.*"; else UPSTREAM_PATTERN="${ROW_PATTERN:-auto}"; fi
   case "$AUTO_RELEASE" in
     true)
       if derive_upstream_identity "HEAD" "$UPSTREAM_URL" "$UPSTREAM_PATTERN"; then
@@ -273,7 +341,7 @@ else
   # NOT success: exit 1 so the subscriber/graph node sees red and the next
   # event re-escalates — green here would re-introduce the green-on-conflict
   # pattern this contract removes (#637 review round 2).
-  echo "ERROR: release line does not contain upstream/$THEIRS after merge — resolution did NOT land (supersession + mint skipped)" >&2
+  echo "ERROR: release line does not contain $MERGE_TARGET after merge — resolution did NOT land (supersession + mint skipped)" >&2
   exit 1
 fi
 
