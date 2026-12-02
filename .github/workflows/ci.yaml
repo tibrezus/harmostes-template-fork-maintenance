@@ -82,6 +82,18 @@ jobs:
     needs: engine-contracts
     steps:
       - uses: actions/checkout@v4
+      - name: extension CM coverage — the file list covers the whole directory
+        run: |
+          set -euo pipefail
+          files=$(sed -n '/name: litellm-provider-extension/,/^  - name:/p' kustomization.yaml \
+            | grep -oE 'litellm-provider/[^=]*' | sed 's|litellm-provider/||' | sort -u)
+          dir=$(ls litellm-provider | sort)
+          if [ "$files" != "$dir" ]; then
+            echo "::error::CM file list does not cover the extension directory"
+            diff <(printf '%s\n' "$dir") <(printf '%s\n' "$files") || true
+            exit 1
+          fi
+          echo "extension CM coverage: $(printf '%s\n' "$dir" | wc -l) files, complete ✓"
       - name: the pinned litellm-provider copy matches the kernel at the pin
         # The resolver's pi extension is a verbatim copy of the kernel's
         # extensions/litellm-provider/ (the same source the worker image

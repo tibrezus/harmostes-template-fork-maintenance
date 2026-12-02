@@ -66,6 +66,8 @@ configMapGenerator:
       - sampling.test.ts=litellm-provider/sampling.test.ts
       - thinking.test.ts=litellm-provider/thinking.test.ts
       - thinking.ts=litellm-provider/thinking.ts
+      - timeout.test.ts=litellm-provider/timeout.test.ts
+      - timeout.ts=litellm-provider/timeout.ts
   # ── pool-scoped STATIC copies (unchanged contract)
   - name: fork-maintenance-scripts
     options:

@@ -277,7 +277,10 @@ PROMPT
   if [ "$HARMOSTES_RC" -ne 0 ]; then
     echo ""
     echo "=== Not resolved (harmostes exit $HARMOSTES_RC) — PR stays labelled needs-conflict-resolution ==="
-    git push --quiet origin "$SYNC_BRANCH" 2>&1 || true   # push partial work for review
+    # The conflict branch is the resolver's stable thread (#637) and the
+    # plugin force-updates it on each walk; a plain push is rejected. Lease
+    # against the fetched remote state so the branch stays coherent.
+    git push --quiet --force-with-lease origin "$SYNC_BRANCH" 2>&1 || true   # push partial work for review
     exit 1
   fi
 fi
@@ -288,7 +291,7 @@ fi
 git checkout --quiet "$SYNC_BRANCH" 2>/dev/null || true
 git add -A 2>/dev/null || true
 git diff --cached --quiet || git commit --no-edit --quiet 2>/dev/null || true
-git push --quiet origin "$SYNC_BRANCH" 2>&1 || true
+git push --quiet --force-with-lease origin "$SYNC_BRANCH" 2>&1 || true
 
 echo ""
 echo "=== Conflicts resolved — opening PR + triggering merge ==="
