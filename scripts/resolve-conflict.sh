@@ -315,12 +315,15 @@ host_pr_merge "$SYNC_BRANCH" >/dev/null 2>&1 || echo "WARNING: PR merge failed f
 # then test reachability. A stale ref made a landed merge look like failure
 # (live: forgejo PR #173 merged, rc 1).
 containment_holds() {
+  # containment_holds <release-branch> <merge-target> — target is the row's
+  # merge source (<remote>/<ref>) and may be upstream/<theirs> for an upstream
+  # row or origin/<trunk> for a trunk propagation.
   local ours="$1" target="$2"
-  # REFSPEC fetch creates the remote ref deterministically — an explicit
-  # ref name lands in FETCH_HEAD only, and DWIM resolution is unreliable.
+  local remote="${target%%/*}" refname="${target#*/}"
+  # REFSPEC fetches create the remote refs deterministically; an explicit
+  # ref name lands in FETCH_HEAD only and DWIM resolution is unreliable.
   git fetch --quiet origin "+refs/heads/$ours:refs/remotes/origin/$ours" 2>/dev/null || return 1
-  local name="${target#origin/}"
-  git fetch --quiet origin "+refs/heads/$name:refs/remotes/$target" 2>/dev/null || return 1
+  git fetch --quiet "$remote" "+refs/heads/$refname:refs/remotes/$target" 2>/dev/null || return 1
   git merge-base --is-ancestor "$target" "origin/$ours" 2>/dev/null
 }
 if containment_holds "$OURS" "$MERGE_TARGET"; then
