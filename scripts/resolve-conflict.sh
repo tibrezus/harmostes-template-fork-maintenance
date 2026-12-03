@@ -307,8 +307,26 @@ host_pr_merge "$SYNC_BRANCH" >/dev/null 2>&1 || echo "WARNING: PR merge failed f
 # Supersession + release mint — only when the merge actually landed, i.e. the
 # release line now CONTAINS the upstream row head (ours ⊇ theirs). The
 # containment check is the truth; host_pr_merge's echo is not.
-git fetch --quiet origin "$OURS" 2>/dev/null || true
-if git merge-base --is-ancestor "$MERGE_TARGET" "origin/$OURS" 2>/dev/null; then
+# Explicit fetch lands in FETCH_HEAD; bind it to the remote ref the check
+# reads (same class as the merge-source binding) — a stale origin/<ours> made
+# a landed merge look like a failure (live: forgejo PR #173 merged, rc 1).
+# containment_holds <ours> <target>: fetch origin/<ours>, bind FETCH_HEAD to
+# the remote ref (an explicit fetch does NOT create refs/remotes/origin/<ours>),
+# then test reachability. A stale ref made a landed merge look like failure
+# (live: forgejo PR #173 merged, rc 1).
+containment_holds() {
+  # containment_holds <release-branch> <merge-target> — target is the row's
+  # merge source (<remote>/<ref>) and may be upstream/<theirs> for an upstream
+  # row or origin/<trunk> for a trunk propagation.
+  local ours="$1" target="$2"
+  local remote="${target%%/*}" refname="${target#*/}"
+  # REFSPEC fetches create the remote refs deterministically; an explicit
+  # ref name lands in FETCH_HEAD only and DWIM resolution is unreliable.
+  git fetch --quiet origin "+refs/heads/$ours:refs/remotes/origin/$ours" 2>/dev/null || return 1
+  git fetch --quiet "$remote" "+refs/heads/$refname:refs/remotes/$target" 2>/dev/null || return 1
+  git merge-base --is-ancestor "$target" "origin/$ours" 2>/dev/null
+}
+if containment_holds "$OURS" "$MERGE_TARGET"; then
   host_pr_close_conflicts "$OURS" "$SYNC_BRANCH" || true
 
   # #627 shared derivation — the SAME helpers phase_tag and
