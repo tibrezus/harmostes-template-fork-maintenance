@@ -227,3 +227,75 @@ fi
 echo ""
 echo "mapping-propagate: $PASS pass, $FAIL fail"
 [ "$FAIL" -eq 0 ] || exit 1
+
+# ── Scenario 4: the stale-output deadlock (#210 aftermath, 2026-12-08) ─────
+# A line whose committed generated layer went stale fails the validation
+# delegate on the UPSTREAM-ONLY tree; the trunk carried the regen fix. The
+# old order validated+pushed upstream first and RETURNED on failure — the
+# trunk could never land on the line that needed it most (rezus/forgejo-17
+# replayed the identical failure Dec 6→8). Contract: the trunk rides INTO
+# the row's validation — one combined validate+push heals the line.
+echo "# stale-output deadlock regression"
+U2="$WORK/u2.git"; git init -q --bare "$U2"
+( cd "$WORK/u"
+  git remote add u2 "$U2"
+  git push -q u2 master refs/tags/v16.0.0
+  git checkout -qb v16.0/line2 v16.0/line
+  echo upstream-move > up2.txt && git add up2.txt && git commit -qm "v16 upstream move"
+  git push -q u2 v16.0/line2 )
+FORK2="$WORK/fork2.git"; git init -q --bare "$FORK2"
+F2="$WORK/f2"; git init -q "$F2"
+( cd "$F2"
+  git fetch -q "$U2" refs/tags/v16.0.0
+  # the line is cut from the PRE-MOVE upstream — the upstream move is
+  # genuinely pending, so the walk exercises the upstream-merge + trunk
+  # + combined-validation path, not the ⊇ no-op.
+  git checkout -q -b rezus/16 FETCH_HEAD
+  # the STALE OUTPUT: committed before the generator fix; only the trunk's
+  # regeneration lets the delegate pass.
+  echo stale > generated.txt && git add generated.txt && git commit -qm "stale generated layer"
+  git checkout -q -b rezus/dev rezus/16
+  echo regenerated > generated.txt && git add generated.txt && git commit -qm "RZ/fix: regenerate the generated layer"
+  git remote add origin "$FORK2"
+  git push -q origin rezus/16 rezus/dev )
+FM2="$WORK/fm2"; mkdir -p "$FM2/scripts" "$FM2/forks"
+cp -r "$ROOT/scripts/." "$FM2/scripts/"
+# The delegate FAILS unless the tree carries the trunk's regeneration —
+# the exact shape: line+upstream alone cannot pass; line+upstream+trunk can.
+printf '#!/usr/bin/env bash\n[ "$(cat generated.txt 2>/dev/null)" = "regenerated" ] || exit 1\nexit 0\n' > "$FM2/stub-validate.sh"
+chmod +x "$FM2/stub-validate.sh"
+cat > "$FM2/forks/deadlock.yaml" <<YAML
+name: deadlock
+mode: mapping
+upstream:
+  url: $U2
+fork:
+  url: $FORK2
+  platform: local
+  delta_trunk: rezus/dev
+validation_command: $FM2/stub-validate.sh
+mappings:
+  - theirs: v16.0/line2
+    ours: rezus/16
+    line: v16
+versioning:
+  tag_pattern: "v*-rezus.*"
+YAML
+OUT=$(cd "$FM2" && timeout 120 bash scripts/sync-fork.sh deadlock all 2>&1)
+RC=$?
+if [ "$RC" -eq 0 ]; then ok "deadlock walk rc 0 (trunk healed the validation)"; else fail "deadlock walk rc $RC"; echo "$OUT" | tail -8; fi
+if git --git-dir="$FORK2" merge-base --is-ancestor refs/heads/rezus/dev refs/heads/rezus/16; then
+  ok "trunk landed on the stale line (rezus/dev subset rezus/16)"
+else
+  fail "the trunk never reached the stale line — the deadlock class"
+fi
+if git --git-dir="$FORK2" log --format=%s refs/heads/rezus/16 | grep -q "v16 upstream move"; then
+  ok "upstream move landed in the same combined push"
+else
+  fail "upstream move missing from the line"
+fi
+if git --git-dir="$FORK2" cat-file -p refs/heads/rezus/16:generated.txt 2>/dev/null | grep -q regenerated; then
+  ok "pushed tree carries the REGENERATED output, not the stale one"
+else
+  fail "the stale output reached the line"
+fi

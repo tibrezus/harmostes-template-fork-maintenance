@@ -198,7 +198,7 @@ mapping_walk() {
     git fetch -q upstream "$theirs" 2>/dev/null || { echo "ERROR: upstream has no $theirs" >&2; return 1; }
     git fetch -q origin "$ours"
 
-    local base pushed_upstream=0 row_conflicted=0
+    local base pushed_upstream=0 row_conflicted=0 trunk_done=0
     # ── Step 1: sync upstream (the ⊇ invariant) ──────────────────────────
     if git merge-base --is-ancestor "upstream/$theirs" "origin/$ours"; then
       echo "  ⊇ holds — no-op"
@@ -208,12 +208,46 @@ mapping_walk() {
       if git merge --no-ff --no-edit \
            -m "RZ/sync: $theirs → $ours ($sync_date)" \
            "upstream/$theirs"; then
-        echo "  merged clean — validating (repo-local delegate: $MAPPING_VALIDATE_CMD)"
-        if mapping_conclude_push "$theirs"; then
-          pushed_upstream=1
-          echo "  pushed — invariant restored (dev-build fires)"
-        else
-          return 1
+        echo "  merged clean — propagating the delta trunk before validating"
+        # ── Step 1b: the trunk rides INTO this row's validation (#210
+        #    aftermath, 2026-12-08). The old order validated + pushed the
+        #    UPSTREAM-ONLY tree and returned on failure — so a line whose
+        #    committed generated layer went stale (a conflict-PR merge
+        #    landed a generator change without a delegate pass) failed
+        #    validation BEFORE the trunk — carrying the unconditional-regen
+        #    delegate that regenerates that exact staleness — could ever
+        #    land. A deadlock only the trunk resolves: every walk replayed
+        #    the identical failure (rezus/forgejo-17, Dec 6→8). One
+        #    validation now covers line+upstream+trunk, one push; when the
+        #    trunk is already an ancestor this is exactly the old behavior.
+        if [ -n "$DELTA_TRUNK" ]; then
+          git fetch -q origin "$DELTA_TRUNK" 2>/dev/null || {
+            echo "ERROR: delta trunk $DELTA_TRUNK is not on origin — fix fork.delta_trunk in the def" >&2
+            return 1
+          }
+          if ! git merge-base --is-ancestor "origin/$DELTA_TRUNK" HEAD; then
+            trunk_done=1
+            echo "  trunk: $(git rev-list --count "HEAD..origin/$DELTA_TRUNK") commit(s) pending from $DELTA_TRUNK"
+            if git merge --no-ff --no-edit \
+                 -m "RZ/trunk: $DELTA_TRUNK → $ours ($sync_date)" \
+                 "origin/$DELTA_TRUNK"; then
+              :
+            else
+              echo "  trunk conflicts — concluding with markers for resolution"
+              conflicted=1
+              row_conflicted=1
+              trunk_done=1
+              mapping_escalate "trunk/$DELTA_TRUNK" "trunk delta"
+            fi
+          fi
+        fi
+        if [ "$row_conflicted" = 0 ]; then
+          if mapping_conclude_push "$theirs"; then
+            pushed_upstream=1
+            echo "  pushed — invariant restored (dev-build fires)"
+          else
+            return 1
+          fi
         fi
       else
         echo "  conflicts — concluding with markers for resolution"
@@ -225,7 +259,7 @@ mapping_walk() {
 
     # ── Step 2: propagate the delta trunk (AFTER upstream — the fork delta
     #    is always applied on top of the line's fresh upstream state) ────
-    if [ -n "$DELTA_TRUNK" ] && [ "$row_conflicted" = 0 ]; then
+    if [ -n "$DELTA_TRUNK" ] && [ "$row_conflicted" = 0 ] && [ "$trunk_done" = 0 ]; then
       git fetch -q origin "$DELTA_TRUNK" 2>/dev/null || {
         echo "ERROR: delta trunk $DELTA_TRUNK is not on origin — fix fork.delta_trunk in the def" >&2
         return 1
