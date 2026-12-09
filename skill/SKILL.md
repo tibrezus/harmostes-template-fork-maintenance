@@ -16,7 +16,7 @@ The process is **universal** along two axes:
 
 Sync uses the **merge model** — the plugin merges the upstream release branch into the fork's release branch (see [Sync model](#sync-model-merge--an-llm-maintainer) below). Conflicts are therefore **localized 3-way regions** (base / ours / theirs), resolved **automatically** when mechanical and via an **LLM-driven agentic protocol** when semantic (upstream changed an API our patch depends on). Either way the resolution lands in the PR for review — never directly on the release branch.
 
-**The canonical source of truth for this skill is co-located with the reference implementation** at `platform/harmostes/fork-maintenance/skill/` in the GitOps repo that owns the maintenance system. The live scripts live one directory up (`scripts/`, `checks/`, `flux/`). `skill/scripts/check-drift.sh` verifies the skill's script templates stay byte-identical to the live scripts, so what an agent reads always matches what the CronJob runs. The copy in `~/.agents/skills/fork-maintenance/` is a synced derivative for agents to load; change the canonical one and re-sync.
+**This skill has two live homes, and prose must not fork between them.** *This repo's* `skill/` is the engine payload: kustomization.yaml generates the `fork-maintenance-skill` / `resolver-skill` ConfigMaps from it, so it is what the cluster's conflict-resolver pod reads. The *agents repo* (`tibrezus/agents`, `skills/fork-maintenance/`) is what coding harnesses load, and it owns the maintenance procedure contract (the dev-workflow gate chain, the fork definition vocabulary). Scripts are guarded against drift by `check-drift.sh` (this repo's CI, `skill-drift` job); **prose is not guarded** — the two `SKILL.md` copies drift silently, so a rule change belongs in both in the same terms, or in one with a pointer from the other. The GitOps repo path (`platform/harmostes/fork-maintenance/skill/`) retired with the ADR-0011 move to this repo — do not cite it.
 
 ## The two-branch topology (load this into your head first)
 
@@ -55,6 +55,20 @@ defaults; per-member defs still win). See
 [architecture.md § Groups](references/architecture.md#groups-one-def-a-whole-organization-kind-group).
 One workflow instance runs the org; per-member outcomes aggregate into
 one PluginResult with a `members[]` array.
+
+## Where a fix lands (contribution rule)
+
+**By default, a fix for an upstream project's bug lands on OUR fork, not as
+an upstream PR.** Fork issues/PRs live in the fork repo; work against the
+upstream project happens only when the owner explicitly asks for it (a demand,
+a maintainer go-ahead) — never independently. Reason: an upstream PR is not
+our dependency — unmerged it changes nothing for us (we still carry the delta);
+merged it arrives on its own release line through the sync chain in due course.
+A demanded upstream patch still needs its fork-side twin (signature-pinned) until
+upstream's release actually carries it. **This file is not read-only
+documentation:** it is delivered as the `fork-maintenance-skill` /
+`resolver-skill` ConfigMap and mounted into the fork-conflict-resolver pod,
+so the agent resolving a sync conflict reads this rule too.
 
 ## Version identity (upstream-identity versioning)
 
