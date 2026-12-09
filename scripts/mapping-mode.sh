@@ -45,6 +45,11 @@ MAPPING_VALIDATE_CMD=$(read_yaml '.validation_command // ".github/fork/sync-vali
 # shellcheck source=scripts/derive-release-version.sh
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/derive-release-version.sh"
+# #98 phase 3: the health emitter (lag / drift / lockstep as DATA, not prose).
+# Sourced for the same reason as above; never changes control flow.
+# shellcheck source=scripts/fork-health.sh
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/fork-health.sh"
 # #627 release contract: tags mirror upstream major.minor.patch exactly,
 # -rezus.NN counts addon builds on top and resets at every upstream change.
 # auto_cut: true → the walk mints the tag right after a validated push
@@ -183,6 +188,9 @@ mapping_walk() {
   # legacy per-row upstream_pattern. No def-level fallback — see header.
   rows=$(read_yaml '.mappings[] | .theirs + " " + .ours + " " + (.line // "") + " " + (.upstream_pattern // "")')
   sync_date=$(date +%F)
+  # #98: one health record per fork, emitted as the walk's LAST stdout line
+  # (the kernel parses only that line, and keeps {artifact,changed,event,status}).
+  fork_health_reset
 
   while read -r theirs ours row_line row_legacy; do
     [ -z "$theirs" ] && continue
@@ -227,7 +235,9 @@ mapping_walk() {
           }
           if ! git merge-base --is-ancestor "origin/$DELTA_TRUNK" HEAD; then
             trunk_done=1
-            echo "  trunk: $(git rev-list --count "HEAD..origin/$DELTA_TRUNK") commit(s) pending from $DELTA_TRUNK"
+            HEALTH_TRUNK_N=$(git rev-list --count "HEAD..origin/$DELTA_TRUNK")
+            echo "  trunk: $HEALTH_TRUNK_N commit(s) pending from $DELTA_TRUNK"
+            fork_health_trunk "$HEALTH_TRUNK_N"
             if git merge --no-ff --no-edit \
                  -m "RZ/trunk: $DELTA_TRUNK → $ours ($sync_date)" \
                  "origin/$DELTA_TRUNK"; then
@@ -265,7 +275,9 @@ mapping_walk() {
         return 1
       }
       if ! git merge-base --is-ancestor "origin/$DELTA_TRUNK" "origin/$ours"; then
-        echo "  trunk: $(git rev-list --count "origin/$ours..origin/$DELTA_TRUNK") commit(s) pending from $DELTA_TRUNK"
+        HEALTH_TRUNK_N=$(git rev-list --count "origin/$ours..origin/$DELTA_TRUNK")
+        echo "  trunk: $HEALTH_TRUNK_N commit(s) pending from $DELTA_TRUNK"
+        fork_health_trunk "$HEALTH_TRUNK_N"
         base=$(git rev-parse "origin/$ours")
         git checkout -q -B sync-work "origin/$ours"
         if git merge --no-ff --no-edit \
@@ -291,12 +303,28 @@ mapping_walk() {
     else
       mapping_release_report "$ours" "$row_pattern"
     fi
+    # ── #98: record this row's lag/drift/lockstep. Runs after step 3 so
+    # IDENTITY/IDENTITY_STATE/REMOTE_LATEST hold the values derive just
+    # computed for the row — the emitter reads them, it never re-derives.
+    fork_health_row "$ours"
+    fork_health_patches "$PWD" "$ours"
+    fork_health_lockstep "$PWD" "$ours"
   done <<< "$rows"
 
+  # #98: the walk's LAST stdout line is the PluginResult — the kernel parses
+  # only that line (internal/worker/plugin.go:36-41) and exposes its "event"
+  # keys as node outputs and attempt-timeline payload, which is where the UI
+  # shows a fork's lag/drift/lockstep ("visible in one place").
+  # DELIBERATELY AFTER the conflict branch, never before it: on exit 2 the
+  # builtin wrapper mints the conflict record
+  # ({"changed":false,"artifact":"conflict",…}) that the run surfaces, and a
+  # JSON line here would be passed through INSTEAD of it — losing the conflict
+  # signal. A conflicted walk is already loud (PR + label + resolver event).
   if [ "$conflicted" = "1" ]; then
     echo "::notice::one or more rows await conflict resolution (PRs above) — resolver escalated"
     return 2   # same escalation code as legacy merge mode's conflict path (#637)
   fi
+  fork_health_emit_json "$FORK_NAME"
   return 0
 }
 
