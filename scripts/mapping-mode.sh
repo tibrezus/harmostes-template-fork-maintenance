@@ -50,6 +50,13 @@ source "$SCRIPT_DIR/derive-release-version.sh"
 # shellcheck source=scripts/fork-health.sh
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/fork-health.sh"
+
+# #98 phase 3: the health record's consumer (see scripts/fork-alert.sh for
+# WHY the alert is engine-side). Sourced here too: mapping mode is where a
+# multi-row fork's lag is most likely to be a condition.
+# shellcheck source=scripts/fork-alert.sh
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/fork-alert.sh"
 # #627 release contract: tags mirror upstream major.minor.patch exactly,
 # -rezus.NN counts addon builds on top and resets at every upstream change.
 # auto_cut: true → the walk mints the tag right after a validated push
@@ -324,6 +331,10 @@ mapping_walk() {
     echo "::notice::one or more rows await conflict resolution (PRs above) — resolver escalated"
     return 2   # same escalation code as legacy merge mode's conflict path (#637)
   fi
+  # #98: alert-or-clear BEFORE the emit (the emit line must stay LAST on
+  # stdout — the kernel parses only that line; fork_alert_apply keeps its
+  # own prose on stderr for exactly that reason).
+  fork_alert_apply
   fork_health_emit_json "$FORK_NAME"
   return 0
 }

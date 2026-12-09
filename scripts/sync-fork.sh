@@ -374,6 +374,14 @@ source "$SCRIPT_DIR/conflict-event.sh"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/fork-health.sh"
 
+# #98 phase 3: the health record's CONSUMER (lag/drift/lockstep become ONE
+# stable issue on the fork's tracker). Engine-side, NOT a Flux Alert: a Flux
+# Alert's eventSources cannot name an arbitrary CRD kind, so nothing Flux-side
+# can read an Attempt's node payload at all — see scripts/fork-alert.sh.
+# shellcheck source=scripts/fork-alert.sh
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/fork-alert.sh"
+
 # ── Phase-mode plumbing ──────────────────────────────────────────────────────
 # The clone lives under HARMOSTES_WORKDIR (the graph executor shares one workdir
 # across the run's nodes) and state passes through .git/harmostes-state.env
@@ -521,6 +529,10 @@ phase_merge() {
     # FALSE: that is this path's existing verdict (the wrapper grepped the
     # banner and got false), so the graph's edge behavior does not change.
     fork_health_merge "$WORKDIR" "$FORK_DEFAULT_BRANCH"
+    # #98: the health record becomes an alert (or, when the axes cleared, the
+    # stale health issue gets closed). BEFORE emit_json: that line must stay
+    # the walk's LAST stdout line (the kernel parses only that one).
+    fork_alert_apply
     fork_health_emit_json "$FORK_NAME" false
     exit 0
   fi
@@ -970,7 +982,10 @@ fi
 # disagree about what health is. changed=true matches this path's existing
 # verdict (a PR landed).
 fork_health_merge "$WORKDIR" "$FORK_DEFAULT_BRANCH"
-fork_health_emit_json "$FORK_NAME" true
+    # #98: alert-or-clear for the record just taken; BEFORE emit_json (ordering
+    # contract: the PluginResult line stays LAST on stdout).
+    fork_alert_apply
+    fork_health_emit_json "$FORK_NAME" true
 
 # Exit 0 explicitly: with set -e, a bare `[ -n "" ] && ...` as the final
 # statement returns 1, which made every successful sync (auto.release: false
