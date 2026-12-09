@@ -389,6 +389,26 @@ result_json() {
     "$changed" "$artifact" "$phase" "$msg"
 }
 
+# The observability lib: re-reads nothing, re-derives nothing — it turns the
+# facts this flow already computed into the attempt's machine-readable record
+# (fork-observability.sh is the derivation-free half; see #98).
+# shellcheck source=scripts/fork-observability.sh
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/fork-observability.sh"
+
+# emit_contract prints the PluginResult as the flow's LAST line. Without it
+# the flow ends in a text block and the wrapper can only grep banners for
+# its verdict — which is why lag, owed release lines, and an uncut release
+# were invisible to every consumer (UI, alert, schedule). Only the exit-0
+# paths emit: the conflict path (exit 2) keeps conflict-event (#637)'s shape,
+# whose tests pin its payload.
+emit_contract() {
+  fork_observability_state
+  printf '{"changed":%s,"artifact":"fork-sync-%s","event":{"phase":"all","fork-observability":%s},"message":%s}\n' \
+    "$1" "$FORK_NAME" "$(fork_observability_json)" \
+    "$(python3 -c 'import json,sys;print(json.dumps(sys.argv[1]))' "$(fork_observability_summary)")"
+}
+
 # ── Phase: merge (clone → merge-base check → merge → divergences) ────────────
 phase_merge() {
   WORKDIR=$(mktemp -d)
@@ -507,6 +527,13 @@ phase_merge() {
     if [ "$AUTO_RELEASE" = "true" ]; then
       phase_tag
     fi
+    # A converged fork is a no-op MERGE, but it can still owe its release
+    # CUT — and this is the ONLY place that signal is recorded, because it
+    # is the path the weekly dead-man's-switch run takes. changed reflects
+    # what this run actually produced: a release cut, nothing otherwise.
+    owes=false
+    [ -n "${RELEASE_TAG:-}" ] && owes=true
+    emit_contract "$owes"
     exit 0
   fi
   if [ "$MASTER_UPTODATE" = 1 ]; then
@@ -949,6 +976,12 @@ fi
     echo "  Divergence: $(if $DIVERGENCE_FAILED; then echo '❌ LOST (needs-fix)'; else echo '✅ intact'; fi)"
     [ -n "${RELEASE_TAG:-}" ] && echo "  Released tag: $RELEASE_TAG (image build triggered)"
 }
+
+# A productive sync ends in the contract line: the PR landed and/or a release
+# was cut (changed=true), and the lag / owed-lines / integrity / owed-release
+# facts ride the same line, so the attempt timeline carries them for every
+# fork on every run.
+emit_contract true
 
 # Exit 0 explicitly: with set -e, a bare `[ -n "" ] && ...` as the final
 # statement returns 1, which made every successful sync (auto.release: false

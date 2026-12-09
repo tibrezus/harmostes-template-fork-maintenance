@@ -81,8 +81,10 @@ mapping_release_report() {
     local anchor
     anchor=$(previous_anchor "$FORK_URL")
     if [ "$IDENTITY_STATE" = "behind" ]; then
+      map_stale=$((map_stale + 1))
       echo "  identity: $anchor STALE — upstream $REMOTE_LATEST not in tree (release line unmapped; exact mapping blocked)"
     elif [ -n "$anchor" ] && [ "$anchor" != "$IDENTITY" ]; then
+      map_pending=$((map_pending + 1))
       echo "  identity: $IDENTITY (exact) — next cut re-bases: $anchor → $IDENTITY-rezus.1"
     else
       echo "  identity: $IDENTITY (exact, anchored)"
@@ -114,7 +116,7 @@ mapping_maybe_cut() {
   if [ "$RELEASE_AUTO_CUT" = "true" ]; then
     local minted
     minted=$(mint_release_tag "origin/$ours" "$IDENTITY" "$FORK_URL") && {
-      [ -n "$minted" ] && echo "  released: $minted (identity $IDENTITY — upstream-mirrored, ordinal reset on change)"
+      [ -n "$minted" ] && map_released=$((map_released + 1)) && echo "  released: $minted (identity $IDENTITY — upstream-mirrored, ordinal reset on change)"
     } || echo "  WARNING: mint/push failed for $next_tag" >&2
   elif [ "$RELEASE_AUTO_CUT" = "label-pr" ]; then
     local pr_url
@@ -179,6 +181,11 @@ mapping_escalate() {
 
 mapping_walk() {
   local rows theirs ours row_line row_legacy row_pattern sync_date conflicted=0 row_n=0
+  # Observability counters (#98): the verdicts this walk already reaches,
+  # read never re-derived — rows owing the upstream merge (lag), rows whose
+  # identity is STALE vs the release line (drift), and rows whose mapped
+  # identity has no -rezus cut at it yet (unreleased-pending).
+  local map_owed=0 map_stale=0 map_pending=0 map_released=0
   # Per-row identity scoping: line: (preferred, derives "<line>.*") or the
   # legacy per-row upstream_pattern. No def-level fallback — see header.
   rows=$(read_yaml '.mappings[] | .theirs + " " + .ours + " " + (.line // "") + " " + (.upstream_pattern // "")')
@@ -203,6 +210,7 @@ mapping_walk() {
     if git merge-base --is-ancestor "upstream/$theirs" "origin/$ours"; then
       echo "  ⊇ holds — no-op"
     else
+      map_owed=$((map_owed + 1))
       base=$(git rev-parse "origin/$ours")
       git checkout -q -B sync-work "origin/$ours"
       if git merge --no-ff --no-edit \
@@ -263,7 +271,27 @@ mapping_walk() {
     echo "::notice::one or more rows await conflict resolution (PRs above) — resolver escalated"
     return 2   # same escalation code as legacy merge mode's conflict path (#637)
   fi
+  # Publish the counters for the dispatch's contract line. `local` would
+  # strand them inside the walk; these are the run's observability record.
+  MAPPING_OWS_ROW=$map_owed; MAPPING_STALE=$map_stale
+  MAPPING_PENDING=$map_pending; MAPPING_RELEASED=$map_released
+  MAPPING_ROWS=$row_n; MAPPING_CONFLICTED=$conflicted
   return 0
+}
+
+# mapping_contract prints the PluginResult for a clean walk. changed=true when
+# the walk actually moved something (a row owed the merge, a cut was minted);
+# lag/stale/pending ride as per-row counts, which is the honest shape for a
+# multi-line fork — the forgejo fork has two tracked majors, so a single
+# fork-wide lag number would conflate them.
+mapping_contract() {
+  local changed=false
+  [ "${MAPPING_OWS_ROW:-0}" -gt 0 ] && changed=true
+  [ "${MAPPING_RELEASED:-0}" -gt 0 ] && changed=true
+  printf '{"changed":%s,"artifact":"fork-sync-%s","event":{"phase":"all","fork-observability":{"rows":%s,"rows_owing_upstream":%s,"identity_stale_rows":%s,"release_pending_rows":%s,"releases_cut":%s,"conflicted_rows":%s}},"message":%s}\n' \
+    "$changed" "$FORK_NAME" \
+    "${MAPPING_ROWS:-0}" "${MAPPING_OWS_ROW:-0}" "${MAPPING_STALE:-0}" "${MAPPING_PENDING:-0}" "${MAPPING_RELEASED:-0}" "${MAPPING_CONFLICTED:-0}" \
+    "$(python3 -c 'import json,sys;print(json.dumps(sys.argv[1]))' "mapping: ${MAPPING_ROWS:-0} rows — owing=${MAPPING_OWS_ROW:-0} stale=${MAPPING_STALE:-0} pending=${MAPPING_PENDING:-0} cut=${MAPPING_RELEASED:-0}")"
 }
 
 mapping_dispatch() {
@@ -296,6 +324,12 @@ mapping_dispatch() {
       # validation failure — both must reach the plugin (set -e would have
       # killed the bare call; an explicit exit keeps that contract visible).
       [ "$walk_rc" -eq 0 ] || exit "$walk_rc"
+      # A clean walk ends in the PluginResult, carrying the same
+      # fork-observability block merge mode emits (fork-observability.sh is
+      # already sourced by sync-fork.sh — the engine is one set). Only the
+      # success path emits: a conflict or a failed validation keeps its own
+      # escalation contract.
+      mapping_contract
       ;;
     *) echo "ERROR: unknown phase '$PHASE'" >&2; exit 1 ;;
   esac

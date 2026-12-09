@@ -124,11 +124,34 @@ if echo "$OUT" | grep -q "trunk: 1 commit(s) pending from rezus/dev"; then
 else
   fail "trunk staleness missing from the walk"; echo "$OUT" | grep -i "trunk" | head -4
 fi
+
+# The mapping transport emits the observability contract too (the fork this
+# observability is about — the forgejo self-sync — has no other record).
+LAST=$(printf '%s' "$OUT" | grep -v '^[[:space:]]*$' | tail -n 1)
+if printf '%s' "$LAST" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); sys.exit(0 if "fork-observability" in d.get("event",{}) else 1)' 2>/dev/null; then
+  ok "a mapping walk ends in a PluginResult carrying fork-observability"
+  FO=$(printf '%s' "$LAST" | python3 -c 'import json,sys; print(json.dumps(json.loads(sys.stdin.read())["event"]["fork-observability"]))' 2>/dev/null)
+  [ "$(printf '%s' "$FO" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); print(d["rows"])')" = "2" ] && ok "rows counted per row (both majors visible: 2)" || fail "expected rows=2 in the block (got: $FO)"
+  # Both rows owed the upstream merge in this fixture, and the walk cut
+  # two releases — the block must say so rather than a default.
+  printf '%s' "$LAST" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read())["event"]["fork-observability"]; sys.exit(0 if d["rows_owing_upstream"]==2 and d["releases_cut"]==2 else 1)' 2>/dev/null \
+    && ok "lag + cuts reported honestly (2 rows owing upstream, 2 releases cut)" || fail "expected owing=2 cut=2, got: $FO"
+else
+  fail "mapping walk's last line is not the contract: $LAST"
+fi
 # Second walk: everything no-op, and the report must now show the trunk
 # satisfied on BOTH lines (walk idempotence + post-propagation report).
 OUT=$(cd "$FM" && timeout 120 bash scripts/sync-fork.sh propagate all 2>&1)
 RC=$?
 if [ "$RC" -eq 0 ]; then ok "second walk rc 0 (idempotent)"; else fail "second walk rc $RC"; fi
+# The lag signal, end to end: the same fork's next walk owes nothing — the
+# count must FALL from 2 to 0, which is precisely what a lag view/alert reads.
+LAST2=$(printf '%s' "$OUT" | grep -v '^[[:space:]]*$' | tail -n 1)
+if printf '%s' "$LAST2" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read())["event"]["fork-observability"]; sys.exit(0 if d["rows_owing_upstream"]==0 and d["rows"]==2 else 1)' 2>/dev/null; then
+  ok "lag falls 2 -> 0 on the next walk (the observable sync-lag signal)"
+else
+  fail "second walk should report rows=2 owing=0 (got: $LAST2)"
+fi
 if echo "$OUT" | grep -q "trunk: rezus/dev ⊆ rezus/16"; then
   ok "post-propagation report: trunk ⊆ rezus/16"
 else
