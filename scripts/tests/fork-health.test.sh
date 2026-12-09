@@ -268,6 +268,84 @@ e=json.loads(sys.stdin.read())["event"]
 sys.exit(0 if {"lag","drift","lockstep"} <= set(e) else 1)
 ' && ok "event carries all three axes (event keys are what the graph exposes as node outputs)" || fail "an axis is not under event"
 
+# ── scenario 4: the MERGE transport (dapr, signoz, semaphore) ───────────────
+# Those forks are whole-repo (mode: merge): the walk has NO rows, so the mapping
+# emitter never ran for them and they had NO health record at all — the wrapper
+# could only grep banners. Same recorder, same axis names: a second emitter with
+# its own numbers would be a second truth.
+echo "# the merge transport records health too"
+MU="$WORK/mu.git"; MF="$WORK/mfork.git"
+git init -q --bare "$MU"
+git init -q --initial-branch=master "$WORK/mu"
+( cd "$WORK/mu" && git remote add origin "$MU"
+  echo base > f && git add f && git commit -qm up-base
+  git push -q origin master )
+git init -q --bare "$MF"
+# A clone carries origin already -> re-point it at the FORK. A bare
+# `git remote add origin` fails and every later push then lands on the
+# upstream, which is the fixture bug class this line records.
+git clone -q "file://$MU" "$WORK/mf"
+( cd "$WORK/mf"
+  git remote set-url origin "$MF"
+  git checkout -q -b rezus/master master
+  printf 'RZ_MERGE_PATCH\n' > patched.txt && git add patched.txt && git commit -qm "fork: merge patch"
+  git push -q origin rezus/master
+  git push -q origin rezus/master:master )
+git --git-dir="$MF" symbolic-ref HEAD refs/heads/rezus/master
+
+cat > "$FM/forks/mergefork.yaml" <<EOF
+name: mergefork
+mode: merge
+upstream:
+  url: $MU
+  branch: master
+fork:
+  url: $MF
+  default_branch: rezus/master
+  mirror_branch: master
+  platform: local
+patches:
+  - file: patched.txt
+    description: "the merge fork patch"
+    signature: RZ_MERGE_PATCH
+validation_command: $FM/stub-validate.sh
+versioning:
+  tag_pattern: "v*-rezus.*"
+auto:
+  merge: false
+  release: false
+EOF
+
+MOUT=$( cd "$FM" && timeout 180 bash scripts/sync-fork.sh mergefork all 2>&1 )
+MJSON=$(printf '%s\n' "$MOUT" | sed '/^[[:space:]]*$/d' | tail -1)
+if printf '%s' "$MJSON" | python3 -c 'import json,sys;json.loads(sys.stdin.read())' 2>/dev/null; then
+  ok "a merge-mode run's LAST stdout line is the PluginResult (not the prose block)"
+  printf '%s' "$MJSON" | python3 -c 'import json,sys; e=json.loads(sys.stdin.read())["event"]; sys.exit(0 if {"lag","drift","lockstep"} <= set(e) else 1)' && ok "the merge record carries the same three axes" || fail "merge record is missing an axis: $MJSON"
+  printf '%s' "$MJSON" | python3 -c 'import json,sys; sys.exit(0 if json.loads(sys.stdin.read())["event"]["drift"]["patches_checked"]==1 else 1)' && ok "the def patch was checked (patches_checked=1)" || fail "merge drift axis did not read the def patches: $MJSON"
+  printf '%s' "$MJSON" | python3 -c 'import json,sys; e=json.loads(sys.stdin.read())["event"]["drift"]; sys.exit(0 if e["signatures_lost"]==[] else 1)' && ok "an intact patch signature reports no loss" || fail "intact patch reported as lost: $MJSON"
+  printf '%s' "$MJSON" | python3 -c 'import json,sys; sys.exit(0 if json.loads(sys.stdin.read())["event"]["lockstep"]["status"]=="not-configured" else 1)' && ok "a def without .lockstep says not-configured (never a false alarm)" || fail "unconfigured lockstep reported a status: $MJSON"
+  # changed stays FALSE on a no-op merge: that is this path's verdict TODAY
+  # (the wrapper grepped the banner and got false), and changed:false marks
+  # the node SKIPPED, so the graph's deploy tail must not start running
+  # because an emitter landed. Do NOT "optimize" this to the run's productivity.
+  printf '%s' "$MJSON" | python3 -c 'import json,sys; sys.exit(0 if json.loads(sys.stdin.read())["changed"] is False else 1)' && ok "a no-op merge keeps changed:false (the graph's edge behavior is unchanged)" || fail "no-op merge flipped changed to true: $MJSON"
+else
+  fail "merge run's last line is not the record: $MJSON"
+fi
+
+# A productive merge run reports the record too, and lag is a REAL number there
+echo "# a productive merge run"
+( cd "$WORK/mu" && echo newer > upnew.txt && git add upnew.txt && git commit -qm "upstream advances" && git push -q origin master )
+( cd "$WORK/mf" && git fetch -q "$MU" master && git checkout -q -B master FETCH_HEAD && git push -q origin master:master )
+MOUT2=$( cd "$FM" && timeout 180 bash scripts/sync-fork.sh mergefork all 2>&1 )
+MJSON2=$(printf '%s\n' "$MOUT2" | sed '/^[[:space:]]*$/d' | tail -1)
+if printf '%s' "$MJSON2" | python3 -c 'import json,sys;json.loads(sys.stdin.read())' 2>/dev/null; then
+  ok "the productive merge run also ends in the record"
+  printf '%s' "$MJSON2" | python3 -c 'import json,sys; sys.exit(0 if json.loads(sys.stdin.read())["changed"] is True else 1)' && ok "a productive merge run reports changed:true (its existing verdict)" || fail "productive merge changed is not true: $MJSON2"
+else
+  fail "productive merge run's last line is not the record: $MJSON2"
+fi
+
 echo ""
 echo "=== fork-health: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ] || exit 1

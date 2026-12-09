@@ -235,6 +235,23 @@ fork_health_registry_latest_tag() {
   fi
 }
 
+# fork_health_merge — one-shot gather for the MERGE transport (dapr, signoz,
+# semaphore: whole-repo forks whose walk has no rows). It calls the SAME
+# recorders mapping mode uses; a second emitter with its own numbers would be
+# a second truth, and the two disagreeing silently is the failure class this
+# axis exists to kill. Identity comes from whatever the tag phase derived
+# (unset -> "none", honest); patches are checked against the release branch
+# WITHOUT a checkout (their gate-4 mirror); lockstep opts in per def exactly
+# like mapping mode. Never fails: by polarity the emitter reports, the gates
+# block.
+fork_health_merge() {
+  local workdir="$1" ours="$2"
+  fork_health_reset
+  fork_health_row "$ours"
+  fork_health_patches "$workdir" "$ours"
+  fork_health_lockstep "$workdir" "$ours"
+}
+
 # fork_health_emit_json <fork> — the walk's LAST stdout line. The kernel keeps
 # {artifact, changed, event, status}; everything structured rides "event".
 #
@@ -245,10 +262,17 @@ fork_health_registry_latest_tag() {
 # workflow would silently stop running. Do NOT "optimize" this to the walk's
 # actual productivity without first checking the template's edge conditions.
 fork_health_emit_json() {
-  local fork="$1"
+  # changed is an ARG because the transports differ: mapping mode must keep
+  # it TRUE (a false there marks the node SKIPPED and stops the graph's
+  # deploy tail), while a merge-mode no-op run is genuinely unchanged and
+  # already reported false through the wrapper's banner grep. Default stays
+  # true so the mapping call site is untouched.
+  local fork="$1" changed="${2:-true}"
+  export FORK_HEALTH_CHANGED="$changed"
   python3 - "$fork" <<PY
 import json, sys, os
 fork = sys.argv[1]
+CHANGED = os.environ.get("FORK_HEALTH_CHANGED", "true") == "true"
 event = {
   "lag": {
     "identity_state": os.environ.get("FORK_HEALTH_LAG_IDENTITY_STATE", "none"),
@@ -267,6 +291,6 @@ event = {
     "fleet_image_tag": os.environ.get("FORK_HEALTH_LOCKSTEP_FLEET", ""),
   },
 }
-print(json.dumps({"changed": True, "artifact": "fork-health-%s" % fork, "event": event}, sort_keys=False))
+print(json.dumps({"changed": CHANGED, "artifact": "fork-health-%s" % fork, "event": event}, sort_keys=False))
 PY
 }

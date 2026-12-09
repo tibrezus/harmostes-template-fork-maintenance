@@ -24,7 +24,7 @@ WORK=$(mktemp -d /var/tmp/grp.XXXXXX)
 trap 'rm -rf "$WORK"' EXIT
 MAINT="$WORK/maint"
 mkdir -p "$MAINT/scripts" "$MAINT/checks" "$MAINT/forks"
-cp "$ROOT/scripts/sync-fork.sh" "$ROOT/scripts/git-host.sh" "$MAINT/scripts/"
+cp "$ROOT/scripts/"*.sh "$MAINT/scripts/"   # the engine is a SET: sync-fork sources git-host, conflict-event, fork-health, derive-release-version, mapping-mode. Hand-listing deps goes red one script at a time.
 cp "$ROOT/checks/validate-fork.sh" "$MAINT/checks/"
 
 # ── Fixture: the rezusforks group def ─────────────────────────────────────
@@ -223,7 +223,7 @@ git fetch -q "$UP_PATH" main && git checkout -qB main FETCH_HEAD && git push -q 
 # bootstrap would seed from nothing)
 git --git-dir="$FORK_PATH" symbolic-ref HEAD refs/heads/main
 mkdir -p "$BS/maint/scripts" "$BS/maint/forks"
-cp "$ROOT/scripts/sync-fork.sh" "$ROOT/scripts/git-host.sh" "$ROOT/scripts/conflict-event.sh" "$BS/maint/scripts/"
+cp "$ROOT/scripts/"*.sh "$BS/maint/scripts/"  # engine set (incl. fork-health)
 cat > "$BS/maint/forks/canary2.yaml" <<EOF
 name: canary2
 upstream:

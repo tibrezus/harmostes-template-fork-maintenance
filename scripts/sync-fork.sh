@@ -366,6 +366,14 @@ FORK_MIRROR_BRANCH=$(read_yaml '.fork.mirror_branch' 2>/dev/null || echo "")
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/conflict-event.sh"
 
+# The fork-health emitter (#98 phase 3). Mapping mode sources it too; sourcing
+# it here makes the MERGE transport (dapr, signoz, semaphore: whole-repo forks
+# with no rows) RECORD its health instead of only printing prose. Those forks
+# had NO health record at all: only mapping-mode.sh called the emitter.
+# shellcheck source=scripts/fork-health.sh
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/fork-health.sh"
+
 # ── Phase-mode plumbing ──────────────────────────────────────────────────────
 # The clone lives under HARMOSTES_WORKDIR (the graph executor shares one workdir
 # across the run's nodes) and state passes through .git/harmostes-state.env
@@ -507,6 +515,13 @@ phase_merge() {
     if [ "$AUTO_RELEASE" = "true" ]; then
       phase_tag
     fi
+    # A no-op MERGE is still a health record — lag is resolved (contained), and
+    # the release/lockstep axes are exactly what this run can say about a fork
+    # that owes no commits but may still owe its release cut. changed stays
+    # FALSE: that is this path's existing verdict (the wrapper grepped the
+    # banner and got false), so the graph's edge behavior does not change.
+    fork_health_merge "$WORKDIR" "$FORK_DEFAULT_BRANCH"
+    fork_health_emit_json "$FORK_NAME" false
     exit 0
   fi
   if [ "$MASTER_UPTODATE" = 1 ]; then
@@ -949,6 +964,13 @@ fi
     echo "  Divergence: $(if $DIVERGENCE_FAILED; then echo '❌ LOST (needs-fix)'; else echo '✅ intact'; fi)"
     [ -n "${RELEASE_TAG:-}" ] && echo "  Released tag: $RELEASE_TAG (image build triggered)"
 }
+
+# The health record for a productive merge-mode sync, LAST so the kernel
+# parses it. Same recorder mapping mode uses — the two transports cannot
+# disagree about what health is. changed=true matches this path's existing
+# verdict (a PR landed).
+fork_health_merge "$WORKDIR" "$FORK_DEFAULT_BRANCH"
+fork_health_emit_json "$FORK_NAME" true
 
 # Exit 0 explicitly: with set -e, a bare `[ -n "" ] && ...` as the final
 # statement returns 1, which made every successful sync (auto.release: false
