@@ -26,6 +26,7 @@ configMapGenerator:
       - scripts/mapping-mode.sh
       - scripts/conflict-event.sh
       - scripts/derive-release-version.sh
+      - scripts/fork-health.sh
       - scripts/backport.sh
       - scripts/git-host.sh
       - scripts/resolve-conflict.sh
@@ -77,6 +78,7 @@ configMapGenerator:
       - scripts/mapping-mode.sh
       - scripts/conflict-event.sh
       - scripts/derive-release-version.sh
+      - scripts/fork-health.sh
       - scripts/backport.sh
       - scripts/git-host.sh
       - scripts/resolve-conflict.sh

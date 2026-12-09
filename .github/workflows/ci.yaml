@@ -33,6 +33,7 @@ jobs:
           bash scripts/tests/mapping-row-pattern.test.sh
           bash scripts/tests/mapping-propagate.test.sh
           bash scripts/tests/trunk-conflict-context.test.sh
+          bash scripts/tests/fork-health.test.sh
       - name: group-def schema gate (validator accepts the shape, rejects the broken ones)
         run: |
           set -euo pipefail
