@@ -89,9 +89,15 @@ reset_axes; set_axes FORK_HEALTH_LOCKSTEP_STATUS=unknown
 [ -z "$(fork_alert_conditions)" ] && ok "unknown lockstep: no condition (a registry outage is never drift)" || fail "unknown raised a condition"
 reset_axes; set_axes FORK_HEALTH_LOCKSTEP_STATUS=lockstep FORK_HEALTH_LAG_IDENTITY_STATE=behind FORK_HEALTH_LAG_IDENTITY=v17.0.1 FORK_HEALTH_LAG_REMOTE_LATEST=v17.0.2
 [ -z "$(fork_alert_conditions)" ] && ok "plain lag with in-step lockstep: no condition (a weekly sync EXISTS to be behind)" || fail "plain lag alarmed: '$(fork_alert_conditions)'"
-reset_axes; set_axes FORK_HEALTH_LOCKSTEP_STATUS=mismatch FORK_HEALTH_LOCKSTEP_VENDORED=v17.0.1-rezus.2 FORK_HEALTH_LOCKSTEP_FLEET=18.0.0-dev.000001
+reset_axes; set_axes FORK_HEALTH_LOCKSTEP_STATUS=fleet-ahead FORK_HEALTH_LOCKSTEP_VENDORED=v17.0.1-rezus.2 FORK_HEALTH_LOCKSTEP_FLEET=18.0.0-dev.000001
 C="$(fork_alert_conditions)"
-case "$C" in *lockstep-mismatch*) ok "induced lockstep mismatch IS a condition ($C)";; *) fail "mismatch not a condition: '$C'";; esac
+case "$C" in *lockstep-fleet-ahead*) ok "fleet-ahead (the pin runs an identity the fork does not ship) IS a condition ($C)";; *) fail "fleet-ahead not a condition: '$C'";; esac
+reset_axes; set_axes FORK_HEALTH_LOCKSTEP_STATUS=fleet-ahead
+C="$(fork_alert_conditions)"
+case "$C" in *lockstep-fleet-ahead*) ok "the pre-split 'mismatch' status STILL alerts (records already stored on live attempts)";; *) fail "legacy mismatch stopped alerting: '$C'";; esac
+reset_axes; set_axes FORK_HEALTH_LOCKSTEP_STATUS=fleet-behind
+C="$(fork_alert_conditions)"
+[ -z "$C" ] && ok "fleet-behind is NOT an alarm (the policy catches up on its own cadence; check-fork-lockstep.sh refuses a permanently frozen pin at MR time)" || fail "a transient policy lag alarmed: '$C'"
 reset_axes; set_axes FORK_HEALTH_LOCKSTEP_STATUS=unreleased-pending FORK_HEALTH_LAG_IDENTITY_STATE=behind
 C="$(fork_alert_conditions)"
 case "$C" in *unreleased-pending*) ok "unreleased-pending IS a condition ($C)";; *) fail "unreleased-pending not a condition: '$C'";; esac
@@ -105,10 +111,10 @@ case "$C" in *patch-signature-lost*) ok "lost patch signature IS a condition ($C
 # the body carries — an alert that does not name the two tags that made it a
 # mismatch would not be actionable.
 clear_calls
-reset_axes; set_axes FORK_HEALTH_LOCKSTEP_STATUS=mismatch FORK_HEALTH_LOCKSTEP_VENDORED=v17.0.1-rezus.2 FORK_HEALTH_LOCKSTEP_FLEET=18.0.0-dev.000001 FORK_HEALTH_LAG_IDENTITY=v17.0.1 FORK_HEALTH_LAG_REMOTE_LATEST=v17.0.2
+reset_axes; set_axes FORK_HEALTH_LOCKSTEP_STATUS=fleet-ahead FORK_HEALTH_LOCKSTEP_VENDORED=v17.0.1-rezus.2 FORK_HEALTH_LOCKSTEP_FLEET=18.0.0-dev.000001 FORK_HEALTH_LAG_IDENTITY=v17.0.1 FORK_HEALTH_LAG_REMOTE_LATEST=v17.0.2
 FAKE_ISSUES_JSON='[]' fork_alert_apply >/dev/null 2>&1
 [ "$(n_calls '/issues')" -ge 1 ] && ok "mismatch within the walk: issue API called ($(n_calls '/issues'))" || { fail "mismatch produced NO issue API call — the acceptance line is unmet"; calls; }
-for want in '18.0.0-dev.000001' 'v17.0.1-rezus.2' 'lockstep-mismatch'; do
+for want in '18.0.0-dev.000001' 'v17.0.1-rezus.2' 'lockstep-fleet-ahead'; do
   case "$(calls)" in *"$want"*) ok "the issue carries $want";; *) fail "issue lacks '$want' — alert not actionable";; esac
 done
 
@@ -129,7 +135,7 @@ grep -q 'trunk_commits_pending\|lockstep' "$CALLS" && ok "the close comment carr
 
 # ── 5. PILEUP self-heal: several open health issues ⇒ keep the oldest ──────
 clear_calls
-reset_axes; set_axes FORK_HEALTH_LOCKSTEP_STATUS=mismatch
+reset_axes; set_axes FORK_HEALTH_LOCKSTEP_STATUS=fleet-ahead
 FAKE_ISSUES_JSON='[{"number":41,"title":"[fork-health] forgejo-e2e — a","pull":null},{"number":57,"title":"[fork-health] forgejo-e2e — b","pull":null}]' fork_alert_apply >/dev/null 2>&1
 grep -q '/issues/57' "$CALLS" && ok "duplicate health issue superseded (contract repairs itself)" || { fail "pileup not healed"; calls; }
 grep -q '/issues/41' "$CALLS" && ok "the OLDEST issue is the one kept" || fail "did not keep the oldest issue"
@@ -146,7 +152,7 @@ FORK_NAME="forgejo-e2e"
 # ── 7. platform: local ⇒ NO API, and no fake tracker ──────────────────────
 clear_calls
 printf 'fork:\n  platform: local\n  url: %s\n' "$FORK_URL" > "$DEF"
-reset_axes; set_axes FORK_HEALTH_LOCKSTEP_STATUS=mismatch
+reset_axes; set_axes FORK_HEALTH_LOCKSTEP_STATUS=fleet-ahead
 fork_alert_apply >/dev/null 2>&1
 [ ! -s "$CALLS" ] && ok "local platform: no issue API (nothing to file into)" || { fail "local platform touched an API"; calls; }
 printf 'fork:\n  platform: forgejo\n  url: %s\n' "$FORK_URL" > "$DEF"
@@ -166,7 +172,7 @@ done
 # must remain the PluginResult, or the kernel loses the record it was built
 # for (internal/worker/plugin.go parses only that line).
 clear_calls
-reset_axes; set_axes FORK_HEALTH_LOCKSTEP_STATUS=mismatch FORK_HEALTH_LAG_IDENTITY=v17.0.1 FORK_HEALTH_LAG_REMOTE_LATEST=v17.0.2
+reset_axes; set_axes FORK_HEALTH_LOCKSTEP_STATUS=fleet-ahead FORK_HEALTH_LAG_IDENTITY=v17.0.1 FORK_HEALTH_LAG_REMOTE_LATEST=v17.0.2
 OUT=$(FAKE_ISSUES_JSON='[]' fork_alert_apply 2>/dev/null)
 [ -z "$OUT" ] && ok "consumer prints NOTHING on STDOUT (the PluginResult line stays LAST)" || fail "consumer polluted STDOUT: '$OUT'"
 
@@ -188,7 +194,7 @@ calls_of() { grep -hE '^[[:space:]]*fork_alert_apply|^[[:space:]]*fork_health_em
 # ── 10. github mirror: same contract, gh instead of curl ───────────────────
 printf 'fork:\n  platform: github\n  url: https://github.com/rezusforks/forgejo-e2e\n' > "$DEF"
 clear_calls
-reset_axes; set_axes FORK_HEALTH_LOCKSTEP_STATUS=mismatch
+reset_axes; set_axes FORK_HEALTH_LOCKSTEP_STATUS=fleet-ahead
 FAKE_ISSUES_JSON='[]' fork_alert_apply >/dev/null 2>&1
 grep -q '^GH ' "$CALLS" && ok "github platform routes through gh" || { fail "github did not use gh"; calls; }
 grep -qE 'issues\?labels=fork-health' "$CALLS" && ok "the lookup filters BY LABEL (stable-issue identity, not title search)" || fail "github lookup does not filter by label"

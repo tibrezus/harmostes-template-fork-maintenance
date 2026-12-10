@@ -229,7 +229,7 @@ S=$(field "$JSON" '["lockstep"]["status"]'); V=$(field "$JSON" '["lockstep"]["ve
 write_def "RZ_MARKER_KEEP" "$LS_MISS" "RZ_MARKER_KEEP"
 OUT=$(run_walk); JSON=$(lastline "$OUT")
 S=$(field "$JSON" '["lockstep"]["status"]'); FT=$(field "$JSON" '["lockstep"]["fleet_image_tag"]')
-[ "$S" = "mismatch" ] && ok "lockstep: mismatch against fleet $FT (the induced mismatch an alert must see)" || fail "lockstep status '$S' (expected mismatch, fleet '$FT')"
+[ "$S" = "fleet-ahead" ] && ok "lockstep: fleet-ahead vs fleet $FT (the induced drift an alert must see)" || fail "lockstep status '$S' (want fleet-ahead, fleet '$FT')"
 
 # a line with NO release tag at all => unreleased-pending
 ( cd "$F" && git tag -d v16.0.5-rezus.1 && git push -q origin :refs/tags/v16.0.5-rezus.1 ) >/dev/null 2>&1 || true
@@ -276,12 +276,63 @@ OUT=$(run_walk); JSON=$(lastline "$OUT")
 S=$(field "$JSON" '["lockstep"]["status"]')
 [ "$S" = "not-configured" ] && ok "lockstep: an image without a channel is not-configured, never unknown" || fail "image-without-channel gave '$S' (want not-configured)"
 
-# ── the LIVE registry path: pagination, not the stub ───────────────────────
+# ── identity parsing is the SAME on both sides (false-alarm fix) ────────────
+# The pins the fleet ACTUALLY runs for dapr and signoz carry a leading "v"
+# ("v1.19.0-rezus.2", "v0.145.0-rezus.5"); the OLD fleet regex was anchored
+# to a digit, so it left the whole tag while the vendored side reduced to
+# "1.19.0" — one identity parsed two ways, answering MISMATCH on EVERY run
+# of an opted-in fork. A permanent false alarm, latent until a fork opts in.
+echo "# identity symmetry"
+LS_VPREF='lockstep:
+  fleet_image: ghcr.io/rezuscloud/forgejo
+  fleet_channel: v16.0.5-rezus'
+REGISTRY_STUB='printf "%s\n" v16.0.5-rezus.1 v16.0.5-rezus.3 sha256:deadbeef'
+write_def "RZ_MARKER_KEEP" "$LS_VPREF" "RZ_MARKER_KEEP"
+OUT=$(run_walk); JSON=$(lastline "$OUT")
+S=$(field "$JSON" '["lockstep"]["status"]'); V=$(field "$JSON" '["lockstep"]["vendored_tag"]'); FT=$(field "$JSON" '["lockstep"]["fleet_image_tag"]')
+# THIS row's point is only that a leading "v" now PARSES: the OLD fleet
+# regex was digit-anchored, left "v16.0.5-rezus.1" whole, and answered MISMATCH
+# on EVERY run of an opted-in fork. The exact status is the truth table's
+# business, so this row accepts any of the three COMPARED states.
+{ [ "$S" = "lockstep" ] || [ "$S" = "fleet-behind" ] || [ "$S" = "fleet-ahead" ]; } && ok "a v-prefixed fleet pin PARSES (status $S)" || fail "v-prefixed fleet pin gave '$S' — the v is still unparseable"
+
+# an unparseable tag shape is NOT drift: the comparison does not exist.
+REGISTRY_STUB='printf "%s\n" latest-rolling sha256:deadbeef'
+write_def "RZ_MARKER_KEEP" "lockstep:
+  fleet_image: ghcr.io/rezuscloud/forgejo
+  fleet_channel: latest" "RZ_MARKER_KEEP"
+OUT=$(run_walk); JSON=$(lastline "$OUT")
+S=$(field "$JSON" '["lockstep"]["status"]'); FT=$(field "$JSON" '["lockstep"]["fleet_image_tag"]')
+[ "$S" = "unknown" ] && ok "an unparseable fleet tag is unknown, never mismatch ($FT)" || fail "unparseable fleet tag '$FT' gave '$S' (want unknown)"
+
+ ───────────────────────
 # The stub above exercises the CALLER; the bug lived in the FETCH. A tag
 # listing returns ~100 tags per page plus a pointer to the next one (OCI: a
 # Link rel="next" header; Docker Hub: a "next" body field). Taking the FIRST
 # PAGE ONLY made sort -V pick the WRONG "newest" -> a FALSE mismatch, which
 # is worse than silence. A curl SHIM with two pages pins all four live rules.
+# ── the lockstep truth table: the vocabulary, defined in ONE place ────────
+# fork_health_compare is a PURE function of two tags, so these rows need no
+# git fixture and no walk. The emitter, the alert predicate and the UI
+# projection are each checked against THESE rows rather than each inventing
+# its own expectation. The shapes are the pins the fleet ACTUALLY RUNS: forge
+# a dev build, dapr/signoz their own -rezus releases.
+echo "# lockstep truth table"
+source "$ROOT/scripts/fork-health.sh"
+cmp_probe() { fork_health_compare "$1" "$2"; printf '%s\n' "$FORK_HEALTH_LOCKSTEP_STATUS"; }
+while IFS='|' read -r fleet vend want why; do
+  [ -z "$fleet" ] && continue
+  got=$(cmp_probe "$fleet" "$vend")
+  [ "$got" = "$want" ] && ok "$want — $why" || fail "want '$want' ($why), got '$got' [fleet=$fleet vendored=$vend]"
+done <<'ROWS'
+17.0.2-dev.000123|v17.0.2-rezus.1|lockstep|fleet consumes a DEV build of the line
+v1.19.0-rezus.2|v1.19.0-rezus.2|lockstep|dapr's pin IS its own release, ordinal equal
+v1.19.0-rezus.2|v1.19.0-rezus.3|fleet-behind|fleet sits on a SUPERSEDED build: the ordinal IS the fact
+v0.145.0-rezus.6|v0.145.0-rezus.5|fleet-ahead|pin runs a release the line does not carry
+v16.9.0-dev.000010|v16.9.1-rezus.1|fleet-behind|the line moved, the policy has not caught up (transient)
+latest-rolling|v17.0.2-rezus.1|unknown|an unparseable fleet tag is never drift
+ROWS
+
 echo "# registry pagination (live fetch path)"
 PS="$WORK/ps"; mkdir -p "$PS"
 cat > "$PS/curl" <<'SHIM'

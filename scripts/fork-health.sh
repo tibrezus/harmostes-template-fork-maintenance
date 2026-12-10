@@ -201,18 +201,135 @@ fork_health_lockstep() {
     FORK_HEALTH_LOCKSTEP_STATUS="unknown"
     return 0
   fi
-  # compare the upstream-mirrored part of both identities: the fleet consumes
-  # a DEV build of the line, so equality is on the mirrored identity the dev
-  # tag was built from (17.0.2-dev.000123 ↔ v17.0.2-rezus.N ⇒ same 17.0.2).
-  local vf vf_id
-  vf=$(printf '%s' "$fleet" | sed -E 's/^([0-9]+\.[0-9]+(\.[0-9]+)?).*/\1/')
-  vf_id=$(printf '%s' "$vendored" | sed -E 's/^v?([0-9]+\.[0-9]+(\.[0-9]+)?).*/\1/')
-  if [ "$vf" = "$vf_id" ]; then
-    FORK_HEALTH_LOCKSTEP_STATUS="lockstep"
-  else
-    FORK_HEALTH_LOCKSTEP_STATUS="mismatch"
-  fi
+  # The upstream-mirrored IDENTITY of each side, PARSED THE SAME WAY ON BOTH.
+  # This was not symmetric: the fleet side was anchored to a DIGIT while the
+  # vendored side allowed an optional "v". The pins the fleet ACTUALLY runs
+  # for dapr and signoz are "v1.19.0-rezus.2" / "v0.145.0-rezus.5" — leading
+  # v — so the fleet regex left the WHOLE tag while the vendored side reduced
+  # to "1.19.0": one identity, two parses, answer MISMATCH on EVERY run of an
+  # opted-in fork. A permanent false alarm is worse than silence — an
+  # operator who has seen one is entitled to discount the channel.
+  # (Latent, not live: no fork has opted in yet, which is the point of the
+  # k8s-config opt-in this enables. Checked against the real pins, not the
+  # dev-channel tags the fixture happens to use.)
+  #
+  # An identity that DID NOT parse is "unknown", never "mismatch": the
+  # comparison does not exist for a tag shape this code does not know, and
+  # claiming drift from an unparseable tag is the same false-alarm class.
+  #
+  # DIRECTION IS DELIBERATELY NOT SPLIT YET. "the fleet runs an identity the
+  # line does not ship" and "the line moved and the fleet has not followed"
+  # are different facts with different remedies — only the first is an alarm
+  # — but neither the UI projection nor the alert vocabulary can act on a
+  # split today, and a status no consumer reads is a word, not a signal.
+  # Filed as the follow-up rather than minted half-supported.
+  local vf vi vo
+  # see fork_health_identity_key / fork_health_compare below: the IDENTITY of
+  # each side is parsed by ONE function, and the -rezus ORDINAL is compared
+  # only when BOTH sides carry one. Rationale (the shapes the fleet actually
+  # pins, not the dev tags the fixture happens to use) is on those functions.
+  # An unparseable shape answers "unknown", never drift; DIRECTION is split
+  # because in every live pin shape the line can sit legitimately ahead of
+  # the fleet while the Flux ImagePolicy catches up, and crying wolf on a
+  # NORMAL transient is how a channel gets ignored.
+  fork_health_compare "$fleet" "$vendored"
 }
+
+# fork_health_identity_key <tag> — splits one tag into its MIRRORED IDENTITY
+# and its -rezus ORDINAL, into the two globals below (a delimited return would
+# be parsed by the caller; house pattern here is exported globals, as the rest
+# of this file already uses).
+#   X.Y.Z-dev.NNNNNN → identity X.Y.Z,          ordinal ""  (a dev build is
+#                                                      the line plus OUR build
+#                                                      counter, which the
+#                                                      fleet does not track)
+#   vX.Y.Z-rezus.N   → identity X.Y.Z, ordinal N   (OUR release: the ordinal
+#                                                      IS the fact — a fleet
+#                                                      on -rezus.2 while the
+#                                                      line ships -rezus.3
+#                                                      is on a SUPERSEDED
+#                                                      BUILD, and reducing
+#                                                      both to X.Y.Z made that
+#                                                      read "lockstep": a
+#                                                      silent miss, the inverse
+#                                                      of a false alarm and
+#                                                      just as bad, because
+#                                                      nothing would ever look)
+#   anything else    → empty identity: no comparison exists.
+# THE "did it parse" TEST is each shape's OWN anchored regex, never "key ≠
+# input": for a release tag the key legitimately IS the tag, and that
+# comparison called a good release unparseable.
+fork_health_identity_key() {
+  local tag="${1#v}" ident ord
+  FORK_HEALTH_IDENTITY_PART=""; FORK_HEALTH_ORDINAL_PART=""
+  if printf '%s' "$tag" | grep -qE '^[0-9]+\.[0-9]+(\.[0-9]+)?-dev\.[0-9]+$'; then
+    ident=$(printf '%s' "$tag" | sed -E 's/^([0-9]+\.[0-9]+(\.[0-9]+)?)-dev\.[0-9]+$/\1/')
+    ord=""
+  elif printf '%s' "$tag" | grep -qE '^[0-9]+\.[0-9]+(\.[0-9]+)?-rezus\.[0-9]+$'; then
+    ident=$(printf '%s' "$tag" | sed -E 's/^([0-9]+\.[0-9]+(\.[0-9]+)?)-rezus\.[0-9]+$/\1/')
+    ord=$(printf '%s' "$tag"  | sed -E 's/^[0-9]+\.[0-9]+(\.[0-9]+)?-rezus\.([0-9]+)$/\2/')
+  else
+    return 0
+  fi
+  FORK_HEALTH_IDENTITY_PART="$ident"; FORK_HEALTH_ORDINAL_PART="$ord"
+}
+
+# fork_health_compare <fleet-tag> <vendored-tag> — the axis, in the order the
+# facts actually branch on: IDENTITY first, then the ORDINAL only when BOTH
+# sides carry one. The ordinal comparison is skipped when only one side has
+# it: that is the DEV-consumption case (the fleet runs a build of the line,
+# the ordinals count OUR addon builds), and comparing across that asymmetry
+# would invent a difference that does not exist.
+fork_health_compare() {
+  local fi oi vi vo
+  fork_health_identity_key "$1"; fi="$FORK_HEALTH_IDENTITY_PART"; oi="$FORK_HEALTH_ORDINAL_PART"
+  fork_health_identity_key "$2"; vi="$FORK_HEALTH_IDENTITY_PART"; vo="$FORK_HEALTH_ORDINAL_PART"
+  if [ -z "$fi" ] || [ -z "$vi" ]; then
+    FORK_HEALTH_LOCKSTEP_STATUS="unknown"; return 0
+  fi
+  if [ "$fi" != "$vi" ]; then
+    # not even the same upstream identity, and WHICH WAY ROUND is the whole
+    # diagnosis. sort|head gives the MINIMUM: fleet lower means the LINE moved
+    # and the policy has not followed (transient); fleet higher means the
+    # pin runs an identity this fork never released (or the line was reset
+    # under it) — that one is the alarm.
+    if [ "$(printf '%s\n%s\n' "$vi" "$fi" | sort -V | head -1)" = "$fi" ]; then
+      FORK_HEALTH_LOCKSTEP_STATUS="fleet-behind"
+    else
+      FORK_HEALTH_LOCKSTEP_STATUS="fleet-ahead"
+    fi
+    return 0
+  fi
+  if [ -n "$oi" ] && [ -n "$vo" ] && [ "$oi" != "$vo" ]; then
+    # same line, different BUILD of it: the ordinal is the whole fact. fleet
+    # ordinal LOWER = the pin is a SUPERSEDED build (the silent miss this
+    # fix exists for); HIGHER = the pin runs a release the line does not
+    # carry. Same direction rule as the identity case: MINIMUM first.
+    if [ "$(printf '%s\n%s\n' "$vo" "$oi" | sort -n | head -1)" = "$oi" ]; then
+      FORK_HEALTH_LOCKSTEP_STATUS="fleet-behind"
+    else
+      FORK_HEALTH_LOCKSTEP_STATUS="fleet-ahead"
+    fi
+    return 0
+  fi
+  FORK_HEALTH_LOCKSTEP_STATUS="lockstep"
+}
+
+# lockstep STATUS VOCABULARY — the wall projection and fork_alert_conditions
+# switch on EXACTLY these; a status neither consumer reads is a word, not a
+# signal, so a new one must land in BOTH at once:
+#   lockstep | fleet-ahead | fleet-behind | unreleased-pending
+#   | unknown | not-configured.
+# "mismatch" is the pre-split spelling: STILL RENDERED (records already stored
+# on live attempts must keep painting) and NO LONGER EMITTED.
+
+# lockstep STATUS VOCABULARY — the wall projection and fork_alert_conditions
+# switch on EXACTLY these; a status neither consumer reads is a word, not a
+# signal, so a new one must land in BOTH at once:
+#   lockstep | fleet-ahead | fleet-behind | unreleased-pending
+#   | unknown | not-configured.
+# "mismatch" is the pre-split spelling: STILL RENDERED (records already stored
+# on live attempts must keep painting) and NO LONGER EMITTED.
 
 # fork_health_registry_latest_tag <image> <channel-prefix> — newest tag of
 # <image> whose name starts with the channel prefix. GHCR: anonymous pull

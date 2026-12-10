@@ -60,13 +60,33 @@
 # ("" = healthy, no alert). Kept as ONE place so the vocabulary the body
 # prints and the decision to file cannot diverge.
 fork_alert_conditions() {
-  local out=""
+  local out=""   # condition tokens; "" = healthy, no issue
   # lockstep: mismatch and unreleased-pending are conditions; unknown and
   # not-configured are NOT (see header). "lockstep" is the healthy state.
+  # DIRECTION decides WHAT IS AN ALARM — see fork-health.sh's truth table for
+  # the vocabulary, and the rows below are the SAME rows that table asserts,
+  # so the emitter and this predicate cannot drift into different meanings:
+  #   fleet-ahead   — the pin runs an identity/ordinal this fork never
+  #                   released. THE pin is wrong. ALARM.
+  #   fleet-behind  — the line has cut a release the Flux policy has not
+  #                   consumed yet. TRANSIENT by nature (weekly walk vs the
+  #                   policy's cadence); a permanently frozen pin is ALREADY
+  #                   refused at MR time by k8-config's check-fork-lockstep
+  #                   sh, so this axis does not also own that case. Reported
+  #                   in the body, NOT a condition: alarming on every normal
+  #                   inter-update window is how a channel gets ignored.
+  #   mismatch      — the pre-split spelling: understood so records already
+  #                   stored on live attempts still alert, never emitted.
+  #   unknown / not-configured — NEVER a condition (see fork-health.sh).
   case "${FORK_HEALTH_LOCKSTEP_STATUS:-}" in
-    mismatch) out="$out lockstep-mismatch" ;;
+    fleet-ahead|mismatch) out="$out lockstep-fleet-ahead" ;;
     unreleased-pending) out="$out unreleased-pending" ;;
   esac
+  # fleet-behind is DELIBERATELY absent from this list: this function returns
+  # the CONDITIONS that open an issue, so a token here IS an alarm. The stale
+  # pin still reaches the reader — fork_alert_state_json prints the whole
+  # record including status and both tags — it just does not, on its own,
+  # make the fork look broken.
   # drift: a declared patch signature lost on the line. This is the divergence
   # class the gates also block on; here it is REPORTED so a fork whose gates
   # pass still cannot silently ship with a signature gone.
