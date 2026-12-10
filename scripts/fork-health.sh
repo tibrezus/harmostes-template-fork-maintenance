@@ -143,21 +143,40 @@ fork_health_patches() {
 }
 
 # fork_health_lockstep <workdir> <ours-ref> — vendored tag vs fleet OCI tag.
-# Requires the def to opt in:
+# The def opts in by naming the ONE fact it does not already carry:
 #   lockstep:
-#     fleet_image: ghcr.io/rezuscloud/forgejo   # registry/repo (no tag)
-#     fleet_channel: dev-17                     # tag prefix the fleet consumes
-#     vendored_tag: <pattern>                   # optional, defaults per line:
-#                                             <channel digits>.x-rezus.*
-# A def without .lockstep emits {"configured": false} and returns 0.
+#     fleet_channel: 17.0.Z-dev                 # tag prefix the fleet consumes
+#     vendored_tag: <pattern>                   # optional, defaults per line
+#     fleet_image: <registry/repo>              # OPTIONAL OVERRIDE ONLY
+# fleet_image DEFAULTS to .release.image_registry — the def already states the
+# image it publishes, and k8-config's check-fork-lockstep.sh derives the same
+# fact from the same key, so restating it would be two declarations of one
+# fact drifting the first time a fork renames its image. A def with no .lockstep
+# (or missing either side) emits {"status":"not-configured"} and returns 0.
 # The fleet tag is LISTED from the registry (anonymous pull token + tag
 # listing); on any network/parse failure the status is "unknown", never
 # "mismatch" — a registry outage is not drift.
 fork_health_lockstep() {
   local workdir="$1" ours="$2" image channel tag vendored fleet
-  image=$(read_yaml '.lockstep.fleet_image // ""')
   channel=$(read_yaml '.lockstep.fleet_channel // ""')
-  [ -z "$image" ] && { FORK_HEALTH_LOCKSTEP_STATUS="not-configured"; return 0; }
+  # ONE declaration of the fleet image, NOT two: the def ALREADY states which
+  # image it publishes (.release.image_registry), and check-fork-lockstep.sh
+  # (k8s-config, the MR-time guard) derives the SAME fact from the SAME key.
+  # Restating it as .lockstep.fleet_image would be a second source of truth
+  # for one fact — the drift class this whole emitter exists to kill, and the
+  # two would disagree the first time a fork renamed its image. So the channel
+  # is the ONLY thing a def must add: it is the fact the def does not otherwise
+  # carry (which tag PREFIX the fleet consumes).
+  # .lockstep.fleet_image remains a valid OVERRIDE for the one legitimate case:
+  # a fork whose fleet image is NOT the image its release flow publishes.
+  image=$(read_yaml '.lockstep.fleet_image // .release.image_registry // ""')
+  if [ -z "$image" ] || [ -z "$channel" ]; then
+    # NOT CONFIGURED, and NOT because of a fault: without BOTH sides the
+    # comparison does not exist. An opted-out def can never produce a false
+    # alarm — that polarity is the reason the axis is def-opt-in at all.
+    FORK_HEALTH_LOCKSTEP_STATUS="not-configured"
+    return 0
+  fi
 
   # the vendored side: the -rezus release the line's HEAD carries. Tags are
   # upstream-mirrored + -rezus.NN (#627 contract), so the line's identity plus
@@ -213,21 +232,66 @@ fork_health_registry_latest_tag() {
     fi
     return 0
   fi
-  host="${image%%/*}"; repo="${image#*/}"
+  host="${image%%/*}"; repo="${image#*/}"; page=0
+  url=""
+  token=""
   case "$host" in
     ghcr.io)
+      url="https://ghcr.io/v2/${repo}/tags/list"
+      # anonymous pull token: OUR packages are PRIVATE, so a tag listing needs
+      # it — verified: an unauthenticated request 403s with "requested access
+      # to the resource is denied". A fork whose listing cannot be fetched
+      # therefore reports "unknown", never a comparison.
       token=$(curl -fsS -m 20 "https://ghcr.io/token?scope=repository:${repo}&service=ghcr.io" 2>/dev/null \
         | python3 -c 'import json,sys;print(json.load(sys.stdin).get("token",""))' 2>/dev/null || true)
-      url="https://ghcr.io/v2/${repo}/tags/list"
-      tags=$(curl -fsS -m 30 -H "Authorization: Bearer ${token:-}" "$url" 2>/dev/null \
-        | python3 -c 'import json,sys;print("\n".join(json.load(sys.stdin).get("tags",[])))' 2>/dev/null || true)
       ;;
-    docker.io)
-      tags=$(curl -fsS -m 30 "https://hub.docker.com/v2/repositories/${repo}/tags?page_size=100" 2>/dev/null \
-        | python3 -c 'import json,sys;print("\n".join(t["name"] for t in json.load(sys.stdin).get("results",[])))' 2>/dev/null || true)
-      ;;
-    *) printf '' ;;
+    docker.io) url="https://hub.docker.com/v2/repositories/${repo}/tags?page_size=100" ;;
+    *) printf ''; return 0 ;;
   esac
+  # PAGINATED, and this is CORRECTNESS not tidiness. Both registries cap a
+  # page at ~100 tags and say whether there is another one (OCI: a Link
+  # rel="next" header; Docker Hub: a "next" field in the body). The OLD code
+  # took the FIRST page only, so sort -V ran over a TRUNCATED set and picked
+  # the WRONG "newest" — which reports a FALSE lockstep mismatch. A false
+  # alarm is worse than silence: once an operator has seen one, they are
+  # entitled to discount the whole channel. The walk (weekly, ~60s budget) is
+  # the reason for the 20-page BOUND: an unbounded follow would hang on a
+  # registry that repeats its own link. HITTING the bound ends the scan
+  # WITHOUT claiming the newest tag SEEN is the newest there IS — the caller
+  # turns an empty answer into "unknown", never into a wrong "lockstep".
+  tags=""
+  while [ -n "$url" ] && [ "$page" -lt 20 ]; do
+    hdr=$(mktemp); page=$((page + 1))
+    body=$(curl -fsS -m 30 -D "$hdr" -H "Authorization: Bearer ${token:-}" "$url" 2>/dev/null)
+    if [ -z "$body" ]; then rm -f "$hdr"; break; fi
+    tags="$tags
+$(printf '%s\n' "$body" | python3 -c 'import json,sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+items = d.get("tags") if "tags" in d else [t["name"] for t in d.get("results", [])]
+print("\n".join(items or []))' 2>/dev/null)"
+    # next-page link, host-specific in shape, one extraction each.
+    url=$(grep -i '^link:' "$hdr" 2>/dev/null | tr ',' '\n' \
+          | grep 'rel="next"' | sed -n 's/.*<\([^>]*\)>.*/\1/p' | head -1)
+    if [ -z "$url" ]; then
+      url=$(printf '%s' "$body" | python3 -c 'import json,sys
+try:
+    print(json.load(sys.stdin).get("next") or "")
+except Exception:
+    print("")' 2>/dev/null)
+    fi
+    rm -f "$hdr"
+  done
+  if [ -n "$url" ]; then
+    # either a next page remains past the bound, or a page FETCH FAILED leaving
+    # $url pointing at the page that never arrived: both mean the set is
+    # INCOMPLETE, so refuse to name a newest at all (an empty answer is the
+    # caller's "unknown", and "unknown" is never rendered as drift).
+    printf ''
+    return 0
+  fi
   if [ -n "$prefix" ]; then
     printf '%s\n' "$tags" | grep -E "^${prefix}" | sort -V | tail -1
   else
