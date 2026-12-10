@@ -352,14 +352,26 @@ done
 case "$url" in
   *page=3*) printf '{"tags": []}\n';;          # page three: nothing more
   *page2*)
-    [ -n "$hdr" ] && printf 'Link: <https://x/tags/list?page=3>; rel="next"\n' > "$hdr"
-    printf '{"tags": ["16.4.9-dev.000001", "16.0.5-dev.000004"]}\n';;
+    # NO further page: the set is COMPLETE once this page arrives.
+    printf '{"tags": ["16.4.9-dev.000001", "16.0.5-dev.000004", "16.4.9-dev.000001-amd64", "16.4.9-dev.000001-arm64"]}\n';;
   */token*)
-    [ -n "$hdr" ] && printf 'Link: <https://x/tags/list?page2>; rel="next"\n' > "$hdr"
+    # THE Link IS A RELATIVE PATH, exactly as GHCR actually sends it:
+    #   </v2/rezuscloud/forgejo/tags/list?last=...>; rel="next"
+    # no scheme, no host. The OLD shim emitted an ABSOLUTE link, which is
+    # why a Link-resolution bug could ship green: the fixture never asked
+    # the code to do the thing the registry makes it do. Curling the path
+    # verbatim fails, the set is INCOMPLETE, and the axis refuses to answer.
+    [ -n "$hdr" ] && printf 'Link: </tags/list?page2>; rel="next"\n' > "$hdr"
     printf '{"token":"tok"}\n';;
   *tags/list*)
-    [ -n "$hdr" ] && printf 'Link: <https://x/tags/list?page2>; rel="next"\n' > "$hdr"
-    printf '{"tags": ["16.0.5-dev.000123", "16.0.5-dev.000120"]}\n';;
+    # TAG VARIANTS, also from the LIVE registry: ghcr publishes ONE release
+    # as SEVERAL tags — v1.19.0-rezus.2 plus per-arch children -amd64 /
+    # -arm64, and (forgejo) per-commit and -rootless suffixed tags. sort -V
+    # ranks the SUFFIXED tag ABOVE the canonical one, so an unfiltered pick
+    # names a tag fork_health_identity_key cannot parse, and the axis
+    # answers "unknown" about a package it had just read perfectly.
+    [ -n "$hdr" ] && printf 'Link: </tags/list?page2>; rel="next"\n' > "$hdr"
+    printf '{"tags": ["16.0.5-dev.000123", "16.0.5-dev.000120", "sha256:deadbeef", "latest", "dev-11951c39"]}\n';;
   *) printf '{"tags": []}\n';;
 esac
 exit 0
@@ -386,7 +398,19 @@ probe() { fork_health_registry_latest_tag ghcr.io/rezuscloud/forgejo 16.4.9-dev;
 printf 'latest=[%s]\n' "\$(probe)"
 EOF
 ( cd "$WORK" && PATH="$PS:$PATH" bash "$WORK/probe.sh" ) > "$WORK/pg.out" 2>&1
-grep -q 'latest=\[16.4.9-dev.000001\]' "$WORK/pg.out" && ok "the newest tag is found PAST PAGE ONE (a truncated listing would have missed it)" || { fail "pagination: $(cat "$WORK/pg.out")"; }
+grep -q 'latest=\[16.4.9-dev.000001\]' "$WORK/pg.out" \
+  && ok "the newest tag is found PAST PAGE ONE over a RELATIVE Link (a truncated listing would have missed it)" \
+  || fail "pagination: $(cat "$WORK/pg.out") (want 16.4.9-dev.000001 — an unresolved relative Link leaves the set INCOMPLETE, and an incomplete set must answer nothing)"
+# the bracketed form is the assertion: sort -V ranks 16.4.9-dev.000001-ARM64
+# ABOVE the canonical tag, so a variant winning the "newest" slot is visible
+# here rather than arriving later as an unexplained "unknown".
+# NEGATIVE, NOT VACUOUS: the exact answer is asserted — a variant would
+# print latest=[16.4.9-dev.000001-arm64], which differs from the required
+# string, so removing the filter turns THIS case red. (Grepping for a
+# suffix that can never match would have passed for the wrong reason.)
+grep -q "^latest=\[16.4.9-dev.000001\]$" "$WORK/pg.out" \
+  && ok "a tag variant never wins the newest slot (answer is the canonical tag exactly)" \
+  || fail "the newest slot was taken by something other than the canonical tag: $(cat "$WORK/pg.out")"
 
 # ── the token exchange IS CREDENTIALED for a PRIVATE package ───────────────
 # The anonymous exchange mints a token that 403s on every manifest of our
@@ -397,6 +421,49 @@ grep -q 'latest=\[16.4.9-dev.000001\]' "$WORK/pg.out" && ok "the newest tag is f
 # (FORK_TOKEN) as Basic auth on the exchange: no new secret, no new
 # permission. Asserted on the ARGUMENT the shim RECEIVED, not on the
 # result — a green "unknown" would look like a correct answer.
+# ── the channel is DERIVED, so an opt-in cannot go stale ──────────────────
+# A literal prefix in the def is a second source of truth for a fact the
+# walk computes: dapr's fleet at v1.19.0-rezus.2 declared "v1.19.0-rezus"
+# lists NOTHING once the line cuts v1.20.0 — the axis reports "unknown"
+# forever, with no def edit and no warning. `consumes:` states only WHICH
+# build of the line the fleet runs, and the identity part comes from the
+# row's own IDENTITY, so it moves WITH the line.
+add_registry() { sed -i "s|^  auto_cut: true|  auto_cut: true\n  image_registry: ghcr.io/rezuscloud/forgejo|" "$FM/forks/health.yaml"; }
+# ── the SHAPE of the registry's answer (what the LIVE registry taught us) ─
+# HARMOSTES_REGISTRY_URL drives the REAL fetch loop (the command stub above
+# bypasses it, which is exactly why both of these shipped green: no stub
+# paginated, and no stub carried the variants a registry emits for one
+# release). A local server stands in for ghcr; nothing leaves the sandbox.
+echo "# derived channel (the opt-in cannot go stale)"
+# v-TOLERANCE on the listing prefix is the same asymmetry that made the
+# comparison answer MISMATCH forever: a "^1.19.0-rezus" grep against a tag
+# reading "v1.19.0-rezus.2" returns EMPTY, and the axis says "unknown" with
+# NOTHING to explain why. The fixture's line identity is 16.0.5 (no v),
+# the tags carry it: BOTH sides must be tolerant.
+REGISTRY_STUB='printf "%s\n" v16.0.5-rezus.1 v16.0.5-rezus.4 v16.0.6-rezus.1'
+write_def "RZ_MARKER_KEEP" "lockstep:
+  consumes: rezus" "RZ_MARKER_KEEP"
+add_registry   # the def ALREADY publishes this image; the opt-in does not restate it
+OUT=$(run_walk); JSON=$(lastline "$OUT")
+S=$(field "$JSON" '["lockstep"]["status"]'); FT=$(field "$JSON" '["lockstep"]["fleet_image_tag"]')
+{ [ "$S" = "lockstep" ] || [ "$S" = "fleet-behind" ] || [ "$S" = "fleet-ahead" ]; } && [ -n "$FT" ] && ok "consumes: rezus derives the channel from the row's identity ($FT) — no per-fork prefix to maintain" || fail "derived channel: status='$S' fleet='$FT' (the def declared no prefix; the walk supplies the identity)"
+# the DEV side of the same def: the ONLY difference is which build.
+REGISTRY_STUB='printf "%s\n" 16.0.5-dev.000120 16.0.6-dev.000002 v16.0.5-rezus.1'
+write_def "RZ_MARKER_KEEP" "lockstep:
+  consumes: dev" "RZ_MARKER_KEEP"
+add_registry
+OUT=$(run_walk); JSON=$(lastline "$OUT")
+S=$(field "$JSON" '["lockstep"]["status"]'); FT=$(field "$JSON" '["lockstep"]["fleet_image_tag"]')
+{ [ "$S" = "lockstep" ] || [ "$S" = "fleet-ahead" ]; } && [ -n "$FT" ] && ok "consumes: dev resolves the dev channel off the same identity ($FT)" || fail "consumes:dev gave status='$S' fleet='$FT'"
+# an unknown `consumes:` value must NOT become a guess: no channel composed
+# means not-configured, the same polarity as a missing one.
+write_def "RZ_MARKER_KEEP" "lockstep:
+  consumes: sometimes" "RZ_MARKER_KEEP"
+add_registry
+OUT=$(run_walk); JSON=$(lastline "$OUT")
+S=$(field "$JSON" '["lockstep"]["status"]')
+[ "$S" = "not-configured" ] || [ "$S" = "unknown" ] && ok "an unrecognised consumes: does not invent a channel" || fail "unrecognised consumes gave '$S' (must not guess)"
+
 echo "# private registry credential"
 cat > "$PS/curl" <<'SHIM'
 #!/usr/bin/env bash

@@ -158,6 +158,23 @@ fork_health_patches() {
 # "mismatch" — a registry outage is not drift.
 fork_health_lockstep() {
   local workdir="$1" ours="$2" image channel tag vendored fleet
+  # .lockstep.fleet_channel is NOT a literal PREFIX TO BE MAINTAINED BY HAND.
+  # Written literally (the original shape: "16.0.5-dev", "17.0.Z-dev") it goes
+  # SILENTLY WRONG the moment the line's identity moves — dapr's fleet at
+  # v1.19.0-rezus.2 with a declared channel "v1.19.0-rezus" lists NOTHING
+  # once the line cuts v1.20.0, and the axis reports "unknown" forever with
+  # no def edit and no warning: a config value that must be re-edited every
+  # release is a second source of truth for a fact the engine computes.
+  # So the IDENTITY part of the channel is DERIVED from the row's own identity
+  # (IDENTITY / the line the caller just derived), and the def states ONLY
+  # WHICH BUILD OF that identity the fleet consumes:
+  #    lockstep: { consumes: dev }    → prefix "<identity>-dev"
+  #    lockstep: { consumes: rezus }  → prefix "<identity>-rezus"
+  # One short value per fork, and it cannot go stale. A literal channel is
+  # still honoured when given (an override for a fork whose fleet is on an
+  # identity OTHER than the line's — which is itself a finding the axis
+  # should be able to express).
+  consumes=$(read_yaml '.lockstep.consumes // ""')
   channel=$(read_yaml '.lockstep.fleet_channel // ""')
   # ONE declaration of the fleet image, NOT two: the def ALREADY states which
   # image it publishes (.release.image_registry), and check-fork-lockstep.sh
@@ -170,6 +187,14 @@ fork_health_lockstep() {
   # .lockstep.fleet_image remains a valid OVERRIDE for the one legitimate case:
   # a fork whose fleet image is NOT the image its release flow publishes.
   image=$(read_yaml '.lockstep.fleet_image // .release.image_registry // ""')
+  # the channel, derived when the def only said WHICH build it consumes.
+  # IDENTITY is the row's own mirrored upstream identity, derived moments
+  # earlier by the same walk that calls this — re-reading it, not re-deriving
+  # it. No identity yet (a line that has never resolved one) means no channel
+  # can be composed: not-configured, honest about which half is missing.
+  if [ -z "$channel" ] && [ -n "$consumes" ] && [ -n "${IDENTITY:-}" ]; then
+    channel=$(printf '%s' "$IDENTITY" | sed -E 's/^v?([0-9]+\.[0-9]+(\.[0-9]+)?).*/\1/')-"$consumes"
+  fi
   if [ -z "$image" ] || [ -z "$channel" ]; then
     # NOT CONFIGURED, and NOT because of a fault: without BOTH sides the
     # comparison does not exist. An opted-out def can never produce a false
@@ -339,23 +364,37 @@ fork_health_compare() {
 # the tag list comes from this command instead of the network, so the suite
 # stays hermetic and deterministic. Receives image and prefix as argv.
 fork_health_registry_latest_tag() {
-  local image="$1" prefix="${2:-}" host repo token url tags
+  local image="$1" prefix="${2:-}" host repo token url tags url_scheme page
   if [ -n "${HARMOSTES_REGISTRY_TAGS_CMD:-}" ]; then
     tags=$(HARMOSTES_IMAGE="$image" HARMOSTES_PREFIX="$prefix" bash -c "${HARMOSTES_REGISTRY_TAGS_CMD}" 2>/dev/null || true)
-    if [ -n "$prefix" ]; then
-      printf '%s\n' "$tags" | grep -E "^${prefix}" | sort -V | tail -1
-    else
-      printf '%s\n' "$tags" | grep -vE '^sha256:' | sort -V | tail -1
-    fi
+    fork_health_pick_newest "$tags" "$prefix"
     return 0
   fi
-  host="${image%%/*}"; repo="${image#*/}"; page=0
+  # page COUNTER is part of the caller's local list, NOT a global: a global
+  # counter would carry over to the next fork's row in the same walk and that
+  # row would hit the 20-page bound before fetching a single page — i.e. every
+  # fork after the first permanently answering "unknown".
+  host="${image%%/*}"; repo="${image#*/}"; page=0; url_scheme=""
+  # HARMOSTES_REGISTRY_URL is the TEST-ONLY seam for the FETCH LOOP ITSELF
+  # (the tag-list command seam above bypasses the loop entirely, which is
+  # exactly why a pagination bug could ship green: no fixture ever asked for
+  # a second page). When set, it IS the first page URL and the origin the
+  # relative Link resolves against; the loop below is otherwise unchanged,
+  # so what the test exercises is the production walk.
+  if [ -n "${HARMOSTES_REGISTRY_URL:-}" ]; then
+    url="$HARMOSTES_REGISTRY_URL"
+    url_scheme="${HARMOSTES_REGISTRY_URL%%/v2/*}"; url_scheme="${url_scheme%%/api/*}"
+    token="${HARMOSTES_REGISTRY_TOKEN:-}"
+    fork_health_fetch_pages "$url" "$url_scheme" "$token"
+    fork_health_pick_newest "$FORK_HEALTH_REGISTRY_TAGS" "$prefix"
+    return 0
+  fi
   url=""
   token=""   # the exchange result; the Basic credential below is FORK_TOKEN,
              # never this variable — do not confuse the two.
   case "$host" in
     ghcr.io)
-      url="https://ghcr.io/v2/${repo}/tags/list"
+      url="https://ghcr.io/v2/${repo}/tags/list"; url_scheme="https://ghcr.io"
       # THE TOKEN EXCHANGE IS CREDENTIALED, NOT ANONYMOUS — and the
       # credential is a token the job ALREADY HAS, not a new secret.
       # Verified from this sandbox (no cluster access) against the live
@@ -383,7 +422,7 @@ fork_health_registry_latest_tag() {
           | python3 -c 'import json,sys;print(json.load(sys.stdin).get("token",""))' 2>/dev/null || true)
       fi
       ;;
-    docker.io) url="https://hub.docker.com/v2/repositories/${repo}/tags?page_size=100" ;;
+    docker.io) url="https://hub.docker.com/v2/repositories/${repo}/tags?page_size=100"; url_scheme="https://hub.docker.com" ;;
     *) printf ''; return 0 ;;
   esac
   # PAGINATED, and this is CORRECTNESS not tidiness. Both registries cap a
@@ -397,10 +436,19 @@ fork_health_registry_latest_tag() {
   # registry that repeats its own link. HITTING the bound ends the scan
   # WITHOUT claiming the newest tag SEEN is the newest there IS — the caller
   # turns an empty answer into "unknown", never into a wrong "lockstep".
+  fork_health_fetch_pages "$url" "$url_scheme" "$token"
+  fork_health_pick_newest "$FORK_HEALTH_REGISTRY_TAGS" "$prefix"
+}
+
+# the page walk, shared VERBATIM by the host-derived path and the test seam:
+# one implementation of "follow the registry until the set is complete",
+# so a fixture cannot pass where production fails.
+fork_health_fetch_pages() {
+  local u="$1" origin="${2:-}" auth="${3:-}" hdr body
   tags=""
-  while [ -n "$url" ] && [ "$page" -lt 20 ]; do
+  while [ -n "$u" ] && [ "$page" -lt 20 ]; do
     hdr=$(mktemp); page=$((page + 1))
-    body=$(curl -fsS -m 30 -D "$hdr" -H "Authorization: Bearer ${token:-}" "$url" 2>/dev/null)
+    body=$(curl -fsS -m 30 -D "$hdr" -H "Authorization: Bearer ${auth:-}" "$u" 2>/dev/null)
     if [ -z "$body" ]; then rm -f "$hdr"; break; fi
     tags="$tags
 $(printf '%s\n' "$body" | python3 -c 'import json,sys
@@ -410,11 +458,21 @@ except Exception:
     sys.exit(0)
 items = d.get("tags") if "tags" in d else [t["name"] for t in d.get("results", [])]
 print("\n".join(items or []))' 2>/dev/null)"
-    # next-page link, host-specific in shape, one extraction each.
-    url=$(grep -i '^link:' "$hdr" 2>/dev/null | tr ',' '\n' \
+    # next-page link, host-specific in shape, one extraction each — and it
+    # may be a RELATIVE PATH: the Link GHCR actually returns is
+    # </v2/rezuscloud/forgejo/tags/list?last=...>; rel="next", a path with
+    # no scheme or host. Curling that verbatim fails on the SECOND page,
+    # which (see the bound below) means an INCOMPLETE set, which means the
+    # axis refuses to answer — so a multi-page package was permanently
+    # "unknown" while a single-page one (fewer than 100 tags) worked, and
+    # the hermetic fixtures, whose stubs never paginate, could not see it.
+    # Resolve against the host we started from; a value that IS absolute
+    # passes through unchanged.
+    u=$(grep -i '^link:' "$hdr" 2>/dev/null | tr ',' '\n' \
           | grep 'rel="next"' | sed -n 's/.*<\([^>]*\)>.*/\1/p' | head -1)
-    if [ -z "$url" ]; then
-      url=$(printf '%s' "$body" | python3 -c 'import json,sys
+    case "$u" in /*) u="${origin}${u}" ;; esac
+    if [ -z "$u" ]; then
+      u=$(printf '%s' "$body" | python3 -c 'import json,sys
 try:
     print(json.load(sys.stdin).get("next") or "")
 except Exception:
@@ -422,19 +480,40 @@ except Exception:
     fi
     rm -f "$hdr"
   done
-  if [ -n "$url" ]; then
-    # either a next page remains past the bound, or a page FETCH FAILED leaving
-    # $url pointing at the page that never arrived: both mean the set is
-    # INCOMPLETE, so refuse to name a newest at all (an empty answer is the
-    # caller's "unknown", and "unknown" is never rendered as drift).
-    printf ''
+  # INCOMPLETE SET => refuse to answer. Either a next page remained past the
+  # 20-page bound, or a page FETCH FAILED and $u names the page that never
+  # arrived. Both mean the newest tag seen may not be the newest that EXISTS,
+  # and a wrong newest is a wrong lockstep — worse than no lockstep. The
+  # empty set is the caller's "unknown", which no consumer renders as drift.
+  if [ -n "$u" ]; then
+    FORK_HEALTH_REGISTRY_TAGS=""
     return 0
   fi
-  if [ -n "$prefix" ]; then
-    printf '%s\n' "$tags" | grep -E "^${prefix}" | sort -V | tail -1
-  else
-    printf '%s\n' "$tags" | grep -vE '^sha256:' | sort -V | tail -1
-  fi
+  FORK_HEALTH_REGISTRY_TAGS="$tags"
+}
+
+# fork_health_pick_newest <tags> <prefix> — the newest tag of a shape this
+# axis can COMPARE, and the ONE place that rule lives (both the stubbed and
+# the live listing go through it, so a fixture cannot pass where production
+# fails).
+#
+# WHY FILTERING IS REQUIRED AT ALL — verified against the LIVE registry,
+# which no fixture can reach: ghcr publishes one release as SEVERAL tags
+# (v1.19.0-rezus.2 plus its per-arch children -amd64 / -arm64), and forgejo
+# additionally carries per-commit and variant tags (16.0.2-rezus.1-61784439aa29
+# …-rootless, dev-11951c39). sort -V ranks the SUFFIXED tag ABOVE the
+# canonical one, so the code named "v1.19.0-rezus.2-arm64" as the fleet tag,
+# fork_health_identity_key found NO shape match, and the axis answered
+# "unknown" on a package it had just read perfectly. A tag the comparison
+# cannot parse must never win the "newest" slot; the filter also drops sha256
+# manifest entries and floating tags (latest, dev, next).
+fork_health_pick_newest() {
+  local tags="$1" prefix="${2:-}" cand
+  cand=$(printf '%s\n' "$tags" \
+    | grep -E '^v?([0-9]+\.[0-9]+(\.[0-9]+)?-(dev\.[0-9]+|rezus\.[0-9]+))$')
+  [ -n "$cand" ] && [ -n "$prefix" ] && cand=$(printf '%s\n' "$cand" | grep -E "^v?${prefix}")
+  [ -z "$cand" ] && return 0
+  printf '%s\n' "$cand" | sort -V | tail -1
 }
 
 # fork_health_merge — one-shot gather for the MERGE transport (dapr, signoz,
