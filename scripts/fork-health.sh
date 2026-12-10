@@ -351,16 +351,37 @@ fork_health_registry_latest_tag() {
   fi
   host="${image%%/*}"; repo="${image#*/}"; page=0
   url=""
-  token=""
+  token=""   # the exchange result; the Basic credential below is FORK_TOKEN,
+             # never this variable — do not confuse the two.
   case "$host" in
     ghcr.io)
       url="https://ghcr.io/v2/${repo}/tags/list"
-      # anonymous pull token: OUR packages are PRIVATE, so a tag listing needs
-      # it — verified: an unauthenticated request 403s with "requested access
-      # to the resource is denied". A fork whose listing cannot be fetched
-      # therefore reports "unknown", never a comparison.
-      token=$(curl -fsS -m 20 "https://ghcr.io/token?scope=repository:${repo}&service=ghcr.io" 2>/dev/null \
-        | python3 -c 'import json,sys;print(json.load(sys.stdin).get("token",""))' 2>/dev/null || true)
+      # THE TOKEN EXCHANGE IS CREDENTIALED, NOT ANONYMOUS — and the
+      # credential is a token the job ALREADY HAS, not a new secret.
+      # Verified from this sandbox (no cluster access) against the live
+      # registry: the anonymous exchange mints a token, but that token 403s
+      # on EVERY manifest of our four published images, because ghcr grants
+      # an anonymous pull token only for PUBLIC packages. So the OLD code
+      # reached a PRIVATE image, got nothing, and reported "unknown" —
+      # forever, silently, for any fork that opted in: observability that
+      # only ever says "I cannot see" is noise with a label.
+      # The fork def declares the PAT the job runs with (fork.token_env →
+      # FORK_TOKEN here, already forwarded by the worker's jobEnvAllowlist),
+      # and GHCR accepts "<any-username>:<that token>" as Basic auth on the
+      # token exchange; the registry then mints a real pull token scoped
+      # to the package the org already owns. NO new secret, NO new permission
+      # — one already-authenticated fact reused.
+      # Without FORK_TOKEN the anonymous path is still tried: public packages
+      # (upstream images a fork mirrors) work with it, and an unreachable
+      # private listing still degrades to "unknown", never to a comparison.
+      if [ -n "${FORK_TOKEN:-}" ]; then
+        token=$(curl -fsS -m 20 -u "rezuscloud:${FORK_TOKEN}" \
+          "https://ghcr.io/token?scope=repository:${repo}&service=ghcr.io" 2>/dev/null \
+          | python3 -c 'import json,sys;print(json.load(sys.stdin).get("token",""))' 2>/dev/null || true)
+      else
+        token=$(curl -fsS -m 20 "https://ghcr.io/token?scope=repository:${repo}&service=ghcr.io" 2>/dev/null \
+          | python3 -c 'import json,sys;print(json.load(sys.stdin).get("token",""))' 2>/dev/null || true)
+      fi
       ;;
     docker.io) url="https://hub.docker.com/v2/repositories/${repo}/tags?page_size=100" ;;
     *) printf ''; return 0 ;;

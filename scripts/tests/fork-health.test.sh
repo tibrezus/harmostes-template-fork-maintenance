@@ -388,6 +388,49 @@ EOF
 ( cd "$WORK" && PATH="$PS:$PATH" bash "$WORK/probe.sh" ) > "$WORK/pg.out" 2>&1
 grep -q 'latest=\[16.4.9-dev.000001\]' "$WORK/pg.out" && ok "the newest tag is found PAST PAGE ONE (a truncated listing would have missed it)" || { fail "pagination: $(cat "$WORK/pg.out")"; }
 
+# ── the token exchange IS CREDENTIALED for a PRIVATE package ───────────────
+# The anonymous exchange mints a token that 403s on every manifest of our
+# published images, so the old code could never SEE a private package and
+# reported "unknown" forever — silently, for every fork that opted in.
+# Verified from a sandbox: ghcr grants an anonymous pull token only for
+# PUBLIC packages. The fix reuses the token the def already declares
+# (FORK_TOKEN) as Basic auth on the exchange: no new secret, no new
+# permission. Asserted on the ARGUMENT the shim RECEIVED, not on the
+# result — a green "unknown" would look like a correct answer.
+echo "# private registry credential"
+cat > "$PS/curl" <<'SHIM'
+#!/usr/bin/env bash
+hdr="" url=""
+# the WHOLE argv is logged: picking out -u by hand is the test's own bug
+# waiting to happen, and the assertion is just "the credential is HERE".
+printf 'ARGS %s\n' "$*" >> "$CALLS2"
+case "$url" in
+  */token*) printf '{"token":"priv"}\n';;
+  *) printf '{"tags": ["v1.19.0-rezus.7", "v1.19.0-rezus.2"]}\n';;
+esac
+exit 0
+SHIM
+chmod +x "$PS/curl"; export CALLS2="$WORK/calls2.log"; : > "$CALLS2"
+cat > "$WORK/cred.sh" <<EOF
+source "$ROOT/scripts/fork-health.sh"
+FORK_TOKEN="def-declared-pat"
+probe() { fork_health_registry_latest_tag ghcr.io/rezuscloud/daprd v1.19.0-rezus; }
+printf 'tag=[%s]\n' "\$(probe)"
+EOF
+( cd "$WORK" && PATH="$PS:$PATH" bash "$WORK/cred.sh" ) > "$WORK/cred.out" 2>&1
+grep -q 'tag=\[v1.19.0-rezus.7\]' "$WORK/cred.out" && ok "a PRIVATE package's newest tag is found WITH the def's own token" || fail "credential path: $(cat "$WORK/cred.out")"
+grep -q -- '-u rezuscloud:def-declared-pat .*token' "$CALLS2" && ok "the TOKEN EXCHANGE carried the def's own PAT (not an anonymous call)" || { fail "no credential on the token exchange: $(cat "$CALLS2")"; }
+# and the axis must NOT silently compare against an empty list: an unreadable
+# private package is "unknown", the polarity the emitter was built on.
+cat > "$WORK/anon.sh" <<EOF
+source "$ROOT/scripts/fork-health.sh"
+unset FORK_TOKEN
+probe() { fork_health_registry_latest_tag ghcr.io/rezuscloud/daprd v1.19.0-rezus; }
+printf 'anon=[%s]\n' "\$(probe)"
+EOF
+( cd "$WORK" && PATH="$PS:$PATH" bash "$WORK/anon.sh" ) > "$WORK/anon.out" 2>&1
+grep -q 'anon=\[v1.19.0-rezus.7\]' "$WORK/anon.out" && ok "the anonymous path still works for a PUBLIC listing (no regression)" || fail "anonymous path regressed: $(cat "$WORK/anon.out")"
+
 # the bound: a registry that keeps handing back a next link must NOT produce
 # an answer, because the set is incomplete — answering with a partial newest
 # is the false alarm this fix exists to prevent.
