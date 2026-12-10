@@ -158,6 +158,23 @@ fork_health_patches() {
 # "mismatch" — a registry outage is not drift.
 fork_health_lockstep() {
   local workdir="$1" ours="$2" image channel tag vendored fleet
+  # .lockstep.fleet_channel is NOT a literal PREFIX TO BE MAINTAINED BY HAND.
+  # Written literally (the original shape: "16.0.5-dev", "17.0.Z-dev") it goes
+  # SILENTLY WRONG the moment the line's identity moves — dapr's fleet at
+  # v1.19.0-rezus.2 with a declared channel "v1.19.0-rezus" lists NOTHING
+  # once the line cuts v1.20.0, and the axis reports "unknown" forever with
+  # no def edit and no warning: a config value that must be re-edited every
+  # release is a second source of truth for a fact the engine computes.
+  # So the IDENTITY part of the channel is DERIVED from the row's own identity
+  # (IDENTITY / the line the caller just derived), and the def states ONLY
+  # WHICH BUILD OF that identity the fleet consumes:
+  #    lockstep: { consumes: dev }    → prefix "<identity>-dev"
+  #    lockstep: { consumes: rezus }  → prefix "<identity>-rezus"
+  # One short value per fork, and it cannot go stale. A literal channel is
+  # still honoured when given (an override for a fork whose fleet is on an
+  # identity OTHER than the line's — which is itself a finding the axis
+  # should be able to express).
+  consumes=$(read_yaml '.lockstep.consumes // ""')
   channel=$(read_yaml '.lockstep.fleet_channel // ""')
   # ONE declaration of the fleet image, NOT two: the def ALREADY states which
   # image it publishes (.release.image_registry), and check-fork-lockstep.sh
@@ -170,6 +187,14 @@ fork_health_lockstep() {
   # .lockstep.fleet_image remains a valid OVERRIDE for the one legitimate case:
   # a fork whose fleet image is NOT the image its release flow publishes.
   image=$(read_yaml '.lockstep.fleet_image // .release.image_registry // ""')
+  # the channel, derived when the def only said WHICH build it consumes.
+  # IDENTITY is the row's own mirrored upstream identity, derived moments
+  # earlier by the same walk that calls this — re-reading it, not re-deriving
+  # it. No identity yet (a line that has never resolved one) means no channel
+  # can be composed: not-configured, honest about which half is missing.
+  if [ -z "$channel" ] && [ -n "$consumes" ] && [ -n "${IDENTITY:-}" ]; then
+    channel=$(printf '%s' "$IDENTITY" | sed -E 's/^v?([0-9]+\.[0-9]+(\.[0-9]+)?).*/\1/')-"$consumes"
+  fi
   if [ -z "$image" ] || [ -z "$channel" ]; then
     # NOT CONFIGURED, and NOT because of a fault: without BOTH sides the
     # comparison does not exist. An opted-out def can never produce a false
@@ -343,7 +368,13 @@ fork_health_registry_latest_tag() {
   if [ -n "${HARMOSTES_REGISTRY_TAGS_CMD:-}" ]; then
     tags=$(HARMOSTES_IMAGE="$image" HARMOSTES_PREFIX="$prefix" bash -c "${HARMOSTES_REGISTRY_TAGS_CMD}" 2>/dev/null || true)
     if [ -n "$prefix" ]; then
-      printf '%s\n' "$tags" | grep -E "^${prefix}" | sort -V | tail -1
+      # THE "v" IS NOT PART OF THE IDENTITY, so a prefix must not be anchored
+      # to it: the same asymmetry that made the lockstep comparison answer
+      # MISMATCH forever (fleet side digit-anchored, vendored side v-tolerant)
+      # reappears here if the grep is "^1.19.0-rezus" while the tag reads
+      # "v1.19.0-rezus.2" — the listing comes back EMPTY, the axis says
+      # "unknown", and NOTHING explains why. Tolerant on BOTH sides.
+      printf '%s\n' "$tags" | grep -E "^v?${prefix}" | sort -V | tail -1
     else
       printf '%s\n' "$tags" | grep -vE '^sha256:' | sort -V | tail -1
     fi
@@ -431,7 +462,7 @@ except Exception:
     return 0
   fi
   if [ -n "$prefix" ]; then
-    printf '%s\n' "$tags" | grep -E "^${prefix}" | sort -V | tail -1
+    printf '%s\n' "$tags" | grep -E "^v?${prefix}" | sort -V | tail -1
   else
     printf '%s\n' "$tags" | grep -vE '^sha256:' | sort -V | tail -1
   fi

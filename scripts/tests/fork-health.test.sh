@@ -397,6 +397,44 @@ grep -q 'latest=\[16.4.9-dev.000001\]' "$WORK/pg.out" && ok "the newest tag is f
 # (FORK_TOKEN) as Basic auth on the exchange: no new secret, no new
 # permission. Asserted on the ARGUMENT the shim RECEIVED, not on the
 # result — a green "unknown" would look like a correct answer.
+# ── the channel is DERIVED, so an opt-in cannot go stale ──────────────────
+# A literal prefix in the def is a second source of truth for a fact the
+# walk computes: dapr's fleet at v1.19.0-rezus.2 declared "v1.19.0-rezus"
+# lists NOTHING once the line cuts v1.20.0 — the axis reports "unknown"
+# forever, with no def edit and no warning. `consumes:` states only WHICH
+# build of the line the fleet runs, and the identity part comes from the
+# row's own IDENTITY, so it moves WITH the line.
+echo "# derived channel (the opt-in cannot go stale)"
+# v-TOLERANCE on the listing prefix is the same asymmetry that made the
+# comparison answer MISMATCH forever: a "^1.19.0-rezus" grep against a tag
+# reading "v1.19.0-rezus.2" returns EMPTY, and the axis says "unknown" with
+# NOTHING to explain why. The fixture's line identity is 16.0.5 (no v),
+# the tags carry it: BOTH sides must be tolerant.
+REGISTRY_STUB='printf "%s\n" v16.0.5-rezus.1 v16.0.5-rezus.4 v16.0.6-rezus.1'
+write_def "RZ_MARKER_KEEP" "lockstep:
+  consumes: rezus" "RZ_MARKER_KEEP"
+add_registry() { sed -i "s|^  auto_cut: true|  auto_cut: true\n  image_registry: ghcr.io/rezuscloud/forgejo|" "$FM/forks/health.yaml"; }
+add_registry   # the def ALREADY publishes this image; the opt-in does not restate it
+OUT=$(run_walk); JSON=$(lastline "$OUT")
+S=$(field "$JSON" '["lockstep"]["status"]'); FT=$(field "$JSON" '["lockstep"]["fleet_image_tag"]')
+{ [ "$S" = "lockstep" ] || [ "$S" = "fleet-behind" ] || [ "$S" = "fleet-ahead" ]; } && [ -n "$FT" ] && ok "consumes: rezus derives the channel from the row's identity ($FT) — no per-fork prefix to maintain" || fail "derived channel: status='$S' fleet='$FT' (the def declared no prefix; the walk supplies the identity)"
+# the DEV side of the same def: the ONLY difference is which build.
+REGISTRY_STUB='printf "%s\n" 16.0.5-dev.000120 16.0.6-dev.000002 v16.0.5-rezus.1'
+write_def "RZ_MARKER_KEEP" "lockstep:
+  consumes: dev" "RZ_MARKER_KEEP"
+add_registry
+OUT=$(run_walk); JSON=$(lastline "$OUT")
+S=$(field "$JSON" '["lockstep"]["status"]'); FT=$(field "$JSON" '["lockstep"]["fleet_image_tag"]')
+{ [ "$S" = "lockstep" ] || [ "$S" = "fleet-ahead" ]; } && [ -n "$FT" ] && ok "consumes: dev resolves the dev channel off the same identity ($FT)" || fail "consumes:dev gave status='$S' fleet='$FT'"
+# an unknown `consumes:` value must NOT become a guess: no channel composed
+# means not-configured, the same polarity as a missing one.
+write_def "RZ_MARKER_KEEP" "lockstep:
+  consumes: sometimes" "RZ_MARKER_KEEP"
+add_registry
+OUT=$(run_walk); JSON=$(lastline "$OUT")
+S=$(field "$JSON" '["lockstep"]["status"]')
+[ "$S" = "not-configured" ] || [ "$S" = "unknown" ] && ok "an unrecognised consumes: does not invent a channel" || fail "unrecognised consumes gave '$S' (must not guess)"
+
 echo "# private registry credential"
 cat > "$PS/curl" <<'SHIM'
 #!/usr/bin/env bash
