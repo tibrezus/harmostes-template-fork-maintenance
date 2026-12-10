@@ -251,7 +251,126 @@ OUT=$(run_walk); JSON=$(lastline "$OUT")
 S=$(field "$JSON" '["lockstep"]["status"]')
 [ "$S" = "unknown" ] && ok "lockstep: unknown when the tag list fails (a network fault is not drift)" || fail "lockstep on registry failure: '$S'"
 
-# ── scenario 5: the keys the kernel keeps, and nothing else ─────────────────
+# ONE declaration, not two (k8s-config#65): the def ALREADY states the image
+# it publishes (.release.image_registry), and k8-config's check-fork-lockstep.sh
+# derives the same fact from the same key. So a def opts in with ONLY the
+# channel — the single fact the def does not otherwise carry. A second declaration
+# would disagree the first time a fork renames its image, which is the drift
+# class this emitter exists to kill.
+REGISTRY_STUB='printf "%s\\n" 16.0.5-dev.000120 16.0.5-dev.000123 16.4.1-dev.000002 sha256:deadbeef'
+( cd "$F" && git tag v16.0.5-rezus.1 rezus/16 && git push -q origin refs/tags/v16.0.5-rezus.1 ) >/dev/null 2>&1 || true
+write_def "RZ_MARKER_KEEP" "lockstep:
+  fleet_channel: 16.0.5-dev" "RZ_MARKER_KEEP"
+sed -i 's|^  auto_cut: true|  auto_cut: true\n  image_registry: ghcr.io/rezuscloud/forgejo|' "$FM/forks/health.yaml"
+OUT=$(run_walk); JSON=$(lastline "$OUT")
+S=$(field "$JSON" '["lockstep"]["status"]'); FT=$(field "$JSON" '["lockstep"]["fleet_image_tag"]')
+[ "$S" = "lockstep" ] && [ -n "$FT" ] && ok "lockstep opts in with the channel ALONE: fleet image defaults from release.image_registry ($FT)" || fail "channel-only opt-in broke the axis: status='$S' fleet='$FT' (default from .release.image_registry failed)"
+
+# the other half of the polarity: an image with NO channel is NOT CONFIGURED,
+# and must read as not-configured, NOT unknown — "unknown" is reserved for a
+# registry that was reached and FAILED; conflating them would make an unfinished
+# def look like an outage and hide the def's own gap.
+write_def "RZ_MARKER_KEEP" "lockstep:
+  fleet_image: ghcr.io/rezuscloud/forgejo" "RZ_MARKER_KEEP"
+OUT=$(run_walk); JSON=$(lastline "$OUT")
+S=$(field "$JSON" '["lockstep"]["status"]')
+[ "$S" = "not-configured" ] && ok "lockstep: an image without a channel is not-configured, never unknown" || fail "image-without-channel gave '$S' (want not-configured)"
+
+# ── the LIVE registry path: pagination, not the stub ───────────────────────
+# The stub above exercises the CALLER; the bug lived in the FETCH. A tag
+# listing returns ~100 tags per page plus a pointer to the next one (OCI: a
+# Link rel="next" header; Docker Hub: a "next" body field). Taking the FIRST
+# PAGE ONLY made sort -V pick the WRONG "newest" -> a FALSE mismatch, which
+# is worse than silence. A curl SHIM with two pages pins all four live rules.
+echo "# registry pagination (live fetch path)"
+PS="$WORK/ps"; mkdir -p "$PS"
+cat > "$PS/curl" <<'SHIM'
+#!/usr/bin/env bash
+# $1..: flags; the URL is the last non-flag arg. -D writes headers.
+hdr="" url=""
+for ((i=1;i<=$#;i++)); do
+  case "${!i}" in
+    -D) j=$((i+1)); hdr="${!j}";;
+    -H) i=$((i+1));;
+    http*) url="${!i}";;
+  esac
+done
+# ORDER IS THE TEST'S POINT: the token endpoint and the PAGED links must
+# match BEFORE the plain first-page default, or page one falls through to an
+# empty listing and the assertion proves nothing about pagination.
+case "$url" in
+  *page=3*) printf '{"tags": []}\n';;          # page three: nothing more
+  *page2*)
+    [ -n "$hdr" ] && printf 'Link: <https://x/tags/list?page=3>; rel="next"\n' > "$hdr"
+    printf '{"tags": ["16.4.9-dev.000001", "16.0.5-dev.000004"]}\n';;
+  */token*)
+    [ -n "$hdr" ] && printf 'Link: <https://x/tags/list?page2>; rel="next"\n' > "$hdr"
+    printf '{"token":"tok"}\n';;
+  *tags/list*)
+    [ -n "$hdr" ] && printf 'Link: <https://x/tags/list?page2>; rel="next"\n' > "$hdr"
+    printf '{"tags": ["16.0.5-dev.000123", "16.0.5-dev.000120"]}\n';;
+  *) printf '{"tags": []}\n';;
+esac
+exit 0
+SHIM
+printf '#!/bin/sh\nexit 0\n' > "$PS/sleep"; chmod +x "$PS/curl" "$PS/sleep"
+# the newest tag matching the channel is on PAGE TWO: a first-page-only read
+# would name 16.0.5-dev.000123 for the 16.4.9-dev channel and call it no
+# match; with the channel of page 1 it would still be right, so BOTH the
+# "newest lives past page 1" and the "truncated set" defects show up here.
+# the recorder uses `local`, so it must be called INSIDE a function, the way
+# the walk calls it. The probe is a written script: nested bash -c quoting
+# would be the test's own bug, not the code's.
+# HARMOSTES_REGISTRY_TAGS_CMD leaks in from the scenario above: it short-
+circuits the FETCH path entirely, so the probe must clear it — the live
+# path is exactly what is under test.
+# $(probe) MUST NOT be expanded by the test shell at write time: an unquoted
+# heredoc would run it where `probe` does not exist and write an empty
+# answer, which fails the assertion for a reason that has nothing to do with
+# the code (the trap that cost this harness three detours).
+cat > "$WORK/probe.sh" <<EOF
+unset HARMOSTES_REGISTRY_TAGS_CMD
+source "$ROOT/scripts/fork-health.sh"
+probe() { fork_health_registry_latest_tag ghcr.io/rezuscloud/forgejo 16.4.9-dev; }
+printf 'latest=[%s]\n' "\$(probe)"
+EOF
+( cd "$WORK" && PATH="$PS:$PATH" bash "$WORK/probe.sh" ) > "$WORK/pg.out" 2>&1
+grep -q 'latest=\[16.4.9-dev.000001\]' "$WORK/pg.out" && ok "the newest tag is found PAST PAGE ONE (a truncated listing would have missed it)" || { fail "pagination: $(cat "$WORK/pg.out")"; }
+
+# the bound: a registry that keeps handing back a next link must NOT produce
+# an answer, because the set is incomplete — answering with a partial newest
+# is the false alarm this fix exists to prevent.
+cat > "$PS/curl" <<'SHIM'
+#!/usr/bin/env bash
+hdr="" url=""
+for ((i=1;i<=$#;i++)); do
+  case "${!i}" in
+    -D) j=$((i+1)); hdr="${!j}";;
+    -H) i=$((i+1));;
+    http*) url="${!i}";;
+  esac
+done
+case "$url" in
+  *"/token"*) printf '{"token":"tok"}\n';;
+  *) [ -n "$hdr" ] && printf 'Link: <https://x/tags/list?page=next>; rel="next"\n' > "$hdr"
+     printf '{"tags": ["1.0.0"]}\n';;
+esac
+exit 0
+SHIM
+chmod +x "$PS/curl"
+cat > "$WORK/bound-probe.sh" <<EOF
+unset HARMOSTES_REGISTRY_TAGS_CMD
+source "$ROOT/scripts/fork-health.sh"
+probe() { fork_health_registry_latest_tag ghcr.io/rezuscloud/forgejo 1; }
+printf 'empty=[%s]\n' "\$(probe)"
+EOF
+( cd "$WORK" && PATH="$PS:$PATH" bash "$WORK/bound-probe.sh" ) > "$WORK/bound.out" 2>&1
+# 1.0.0 DOES match the channel: WITHOUT the incomplete-set guard the function
+# would answer "1.0.0" — a partial newest, and the FALSE mismatch this fix
+# exists to prevent. The assertion only bites because the channel matches.
+grep -q 'empty=\[\]' "$WORK/bound.out" && ok "a never-ending listing yields NOTHING, even when the partial page WOULD have matched the channel" || { fail "bound: answered with a partial newest: $(cat "$WORK/bound.out")"; }
+
+ ─────────────────
 echo "# kernel-visible surface"
 write_def "RZ_MARKER_KEEP" "" "RZ_MARKER_KEEP"
 OUT=$(run_walk); JSON=$(lastline "$OUT")
