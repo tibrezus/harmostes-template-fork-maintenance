@@ -11,16 +11,16 @@ risk, upstream range). The resolver — `resolve-conflict.sh <fork>` — is the
 agentic consumer, also runnable standalone (locally or as a one-off Job):
 
 ```bash
-# locally / as a one-off Job — needs ZAI_API_KEY + the host token + pi on PATH
+# locally / as a one-off Job — engine binding: ZAI_API_KEY + host token + pi on PATH
 MAINT_DIR=/workspace ZAI_API_KEY=… /workspace/scripts/resolve-conflict.sh forgejo
 # exit 0 = resolved + deployed (merged); 1 = escalated (PR left labelled)
 ```
 
-It recreates the conflict deterministically (re-merge upstream), invokes
-the pi.dev harness with **this skill** + the `needs-fix` payload, then
-re-runs the non-negotiable gates — marker scan, `validate-fork.sh`, patch
-signatures — as **proof** (an agent's "I resolved it" is a claim; green
-gates are proof). On green it pushes the sync branch and auto-merges (+
+It recreates the conflict deterministically (re-merge upstream), drives
+**this skill** with the `needs-fix` payload (the engine binds pi via
+harmostes — `--skill --model --tools`; the protocol itself is
+harness-neutral — [SKILL.md](../SKILL.md#universality-and-fan-out-any-harness)),
+then re-runs the gates as **proof** ([gate 6](safeguards.md)). On green it pushes the sync branch and auto-merges (+
 auto-releases if opted in) so the fork deploys. On failure it pushes the
 partial work and leaves the PR labelled `needs-conflict-resolution` for a
 human — the release branch is never the experiment. See
@@ -46,7 +46,7 @@ cut** — a backport only advances the branch; the next sync's auto-release
 (or a manual `v*-rezus.N` tag) builds the image.
 
 On cherry-pick conflict (exit 2) it pushes the partial branch and writes
-`manifests/<fork>-needs-fix.json` — the pi agent then resolves the 3-way
+`manifests/<fork>-needs-fix.json` — an agent (any harness) then resolves the 3-way
 regions per [conflict-resolution.md](conflict-resolution.md), rewords to
 `RZ/bp:`, re-runs the gates, and pushes (gate-as-proof, same as a sync
 conflict).
@@ -56,7 +56,7 @@ conflict).
 | Human touchpoint | Here |
 |------------------|------|
 | Merge upstream regularly | Event-driven sync: mirror-branch push webhook → `sync-fork.sh` (no human) |
-| Resolve merge conflicts | `resolve-conflict.sh`: pi agent + skill + gate-feedback loop (no human) |
+| Resolve merge conflicts | `resolve-conflict.sh`: agent (any harness) + skill + gate-feedback loop (no human) |
 | Backports of critical fixes | `backport.sh` (deterministic; agent on conflict) |
 | Start the next major's release line | **Major-version transition runbook** (below) |
 
@@ -101,7 +101,6 @@ pass its gate before the next):
 ## Add a new fork
 
 Edit only data + one hook. No plugin changes. See
-[architecture.md](architecture.md#adding-a-new-fork) and
 [`templates/fork.yaml`](../templates/fork.yaml):
 
 1. `forks/<name>.yaml` — declarative definition (upstream, fork, host,

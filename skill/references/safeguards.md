@@ -41,7 +41,7 @@ patches:
     signature: "case promql.String:"
 ```
 
-The plugin counts occurrences after merge. Zero occurrences → the patch was lost (upstream refactored the function) → PR labelled `needs-review`, not auto-merged.
+The plugin counts occurrences after merge. Zero occurrences → the patch was lost (upstream refactored the function) → PR labelled `needs-review`, not auto-merged. Present is necessary, not sufficient: a patch upstream absorbed *without* a conflict still greps — the [absorbed-patch check](conflict-resolution.md#gate-4-patch-signatures-tells-you-which-it-is-cheaply) retires it.
 
 **Prevents**: a silent regression where upstream's refactor removes our fix and nobody notices because the build still passes (our code path just isn't called anymore). The signature is evidence the patch is *live*, not just present.
 

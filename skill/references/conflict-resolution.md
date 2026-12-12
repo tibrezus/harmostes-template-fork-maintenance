@@ -23,6 +23,7 @@ Before reading diffs, run the signature check from the fork definition:
 
 - Signature still present (correct count) → our patch survived; any remaining marker is **mechanical**. Re-apply mechanically.
 - Signature absent → our patch was dropped/refactored by upstream → **semantic**. Investigate.
+- Signature present **and** upstream's range touched the patched file without conflicting → **check absorption**: if upstream now does what the patch did, retire it (delete ours, drop the def entry). A redundant patch is delta paid on every future sync — present is necessary, not sufficient.
 
 This is a O(files) grep, not a reasoning task. Do it first.
 
@@ -56,16 +57,20 @@ Assemble, for the agent (or yourself):
 - The build error if any (gate 5 output).
 - Relevant tests for the patched behaviour.
 
-### 2. Enumerate resolutions (never accept the first)
+### 2. Enumerate resolutions, ranked by delta shrinkage
 
-Generate 2–4 ranked options. Typical axes:
+**Upstream is the contract; the fork bends.** Upstream's new shape is
+never forked — no local API kept over an upstream rename, no undeclared
+re-introduction of a removed path (only `deletions:` diverge permanently,
+and only as declared data). Generate 2–4 options; the smallest surviving
+change that keeps the declared intent wins:
 
+- **Adopt upstream** if it now does what our patch did — preferred: delete ours, drop the def entry.
 - **Port our patch** to upstream's new API (preserve the feature).
-- **Adopt upstream** if it now does what our patch did (our patch becomes dead code → delete it, update the fork definition).
 - **Reimplement** the feature a different way that fits the new shape.
 - **Defer** — keep our patch behind a feature flag pending a larger refactor.
 
-Each option must state a falsifiable prediction: "if I do X, the build passes and `<signature>` reappears."
+Each option must state a falsifiable prediction: "if I do X, the build passes and `<signature>` reappears" (for adopt: "…and the def entry is gone").
 
 ### 3. Resolve, then RE-VALIDATE (gate 6 — the non-negotiable step)
 
@@ -77,7 +82,7 @@ bash checks/validate-fork.sh <fork> <workdir>           # gate 5: green
 # for each patch: grep -c "<signature>" <file>           # gate 4: count correct
 ```
 
-An agent's "I resolved it" is a claim. A green `validate-fork.sh` + intact signatures is proof. **Never mark a PR auto-mergeable after agentic resolution without re-running the gates.** This is what stops a hallucinated resolution from deploying.
+A claim earns nothing; the gates re-run on the pushed branch are the proof. **Never mark a PR auto-mergeable after agentic resolution without re-running them** ([gate 6](safeguards.md)).
 
 ### 4. Update the fork definition if the patch changed
 
@@ -115,7 +120,7 @@ For full automation, the sync emits a `needs-fix` payload the agent consumes:
 }
 ```
 
-The agent runs the protocol above and pushes to the *same sync branch*. The existing PR re-runs validation; green → `auto-merge`. No special merge path — the agent is just another contributor whose edits must pass the gates.
+The agent runs the protocol above and pushes to the *same sync branch*. The existing PR re-runs validation; green → `auto-merge`. No special merge path — the agent is just another contributor whose edits must pass the gates. Fan-out units and return contracts for any harness: [SKILL.md](../SKILL.md#universality-and-fan-out-any-harness).
 
 ## The invariant holds
 
